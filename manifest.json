@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "СУД САСАВОТА — история Twitch",
+  "version": "1.0.0",
+  "description": "Переносит видимую историю чата из панели апелляций Twitch в СУД САСАВОТА.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.twitch.tv/*",
+    "https://dashboard.twitch.tv/*",
+    "https://sud-sasavota.vercel.app/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "СУД САСАВОТА — история Twitch",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.twitch.tv/*", "https://dashboard.twitch.tv/*"],
+      "js": ["extractor.js", "twitch-panel.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://sud-sasavota.vercel.app/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["site-bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}
