@@ -146,14 +146,11 @@
     const tabIndex = lines.findIndex((line) => /^Журналы чата/i.test(line));
     const chatEnd = decisionIndex > tabIndex ? decisionIndex : lines.length;
     const chat = [];
-    const seen = new Set();
     if (tabIndex >= 0) {
       for (const line of lines.slice(tabIndex + 1, chatEnd)) {
         if (!TIME_PATTERN.test(line) && !/^AutoMod\s*:/i.test(line)) continue;
         const parsedRow = parseChatRow(line, nickname);
-        const key = `${parsedRow.time}|${parsedRow.author}|${parsedRow.text}`;
-        if (!parsedRow.text || seen.has(key)) continue;
-        seen.add(key);
+        if (!parsedRow.text) continue;
         chat.push({
           ...parsedRow,
           flagged: /AutoMod|удалено|задержано|заблокированн/i.test(line) || undefined,
@@ -236,7 +233,6 @@
     let activeDate = "";
     let lastBan = null;
     const chat = [];
-    const seen = new Set();
     const escapedNickname = nickname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const banPattern = new RegExp(`^(\\d{1,2}:\\d{2})\\s*[a-z0-9_]{2,25}\\s+банит\\s+${escapedNickname}$`, "i");
 
@@ -263,9 +259,7 @@
         if (!TIME_PATTERN.test(line) && !/^(AutoMod|[a-z0-9_]{2,25})\s*:/i.test(line) && !banMatch) continue;
 
         const parsedRow = parseChatRow(line, nickname);
-        const key = `${parsedRow.time}|${parsedRow.author}|${parsedRow.text}`;
-        if (!parsedRow.text || seen.has(key)) continue;
-        seen.add(key);
+        if (!parsedRow.text) continue;
         chat.push({
           ...parsedRow,
           flagged: childFlagged || undefined,
@@ -300,14 +294,11 @@
       if (!previous || record.text.length > previous.text.length) byRow.set(rowKey, record);
     }
 
-    const seen = new Set();
     return Array.from(byRow.values())
       .sort((a, b) => a.y - b.y)
       .flatMap((record) => {
         const parsedRow = parseChatRow(record.text, nickname);
-        const key = `${parsedRow.time}|${parsedRow.author}|${parsedRow.text}`;
-        if (!parsedRow.text || seen.has(key)) return [];
-        seen.add(key);
+        if (!parsedRow.text) return [];
         return [{
           ...parsedRow,
           flagged: /AutoMod|удалено|задержано|заблокированн/i.test(record.text) || undefined,

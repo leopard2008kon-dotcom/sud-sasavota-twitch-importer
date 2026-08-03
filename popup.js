@@ -3,11 +3,18 @@ const SCAN_PROGRESS_PREFIX = "sudSasavotaAutoScanProgressV1:";
 const LEGACY_STORAGE_KEY = "sudSasavotaPanelCasesV1";
 const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
 const AUTO_SCAN_KEY = "sudSasavotaAutoScanV1";
+const SCAN_ERROR_PREFIX = "sudSasavotaAutoScanErrorV1:";
+const SCAN_HEALTH_PREFIX = "sudSasavotaAutoScanHealthV1:";
+const SCAN_PROGRESS_VERSION = 3;
 const ARCHIVE_VERSION = 1;
 const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
 const status = document.querySelector("#status");
 const clearButton = document.querySelector("#clear");
 const toggleScanButton = document.querySelector("#toggle-scan");
+
+function validEpoch(epoch) {
+  return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
+}
 
 async function refresh() {
   const stored = await chrome.storage.local.get(null);
@@ -15,7 +22,7 @@ async function refresh() {
   const control = stored[CAPTURE_CONTROL_KEY];
   const controlExpiry = Number(control?.expiresAt);
   const activeEpoch = control?.enabled === true
-    && typeof control.epoch === "string"
+    && validEpoch(control.epoch)
     && typeof control.broadcasterId === "string"
     && /^\d{1,32}$/.test(control.broadcasterId)
     && typeof control.broadcasterLogin === "string"
@@ -25,10 +32,12 @@ async function refresh() {
     && controlExpiry <= now + EVIDENCE_TTL_MS
     ? control.epoch
     : null;
-  const expiredKeys = [];
   const cases = [];
+  const archiveKey = activeEpoch
+    ? `${STORAGE_PREFIX}login:${control.broadcasterLogin}:epoch:${activeEpoch}`
+    : "";
   for (const [key, value] of Object.entries(stored)) {
-    if (!key.startsWith(STORAGE_PREFIX)) continue;
+    if (!archiveKey || key !== archiveKey) continue;
     const expiresAt = Number(value?.expiresAt);
     if (
       value?.version !== ARCHIVE_VERSION
@@ -38,27 +47,42 @@ async function refresh() {
       || expiresAt <= now
       || expiresAt > now + EVIDENCE_TTL_MS
     ) {
-      expiredKeys.push(key);
       continue;
     }
     cases.push(...value.cases);
   }
-  if (stored[LEGACY_STORAGE_KEY] !== undefined) expiredKeys.push(LEGACY_STORAGE_KEY);
-  if (expiredKeys.length > 0) await chrome.storage.local.remove(expiredKeys);
   const messageCount = cases.reduce((total, item) => total + (Array.isArray(item?.chat) ? item.chat.length : 0), 0);
   const progressKey = control?.broadcasterLogin
-    ? `${SCAN_PROGRESS_PREFIX}login:${control.broadcasterLogin}`
+    ? `${SCAN_PROGRESS_PREFIX}login:${control.broadcasterLogin}:epoch:${activeEpoch}`
     : "";
   const progress = progressKey ? stored[progressKey] : null;
-  const processed = progress?.epoch === activeEpoch && Number.isSafeInteger(progress.processed)
+  const processed = progress?.version === SCAN_PROGRESS_VERSION
+    && progress.epoch === activeEpoch
+    && Number.isSafeInteger(progress.processed)
     ? Math.max(0, progress.processed)
     : cases.length;
   const progressText = processed > 0
     ? ` Автоскан: обработано ${processed}${progress?.complete === true ? ", очередь просмотрена" : ""}.`
     : "";
+  const rawScanError = control?.broadcasterLogin
+    ? stored[`${SCAN_ERROR_PREFIX}login:${control.broadcasterLogin}:epoch:${activeEpoch}`]
+    : null;
+  const scanHealth = control?.broadcasterLogin
+    ? stored[`${SCAN_HEALTH_PREFIX}login:${control.broadcasterLogin}:epoch:${activeEpoch}`]
+    : null;
+  const scanError = rawScanError?.epoch === activeEpoch
+    && (
+      scanHealth?.epoch !== activeEpoch
+      || Number(scanHealth.occurredAt) < Number(rawScanError.occurredAt)
+    )
+    ? rawScanError
+    : null;
+  const errorText = scanError?.message
+    ? ` Ошибка автоскана (${scanError.stage || "unknown"}): ${String(scanError.message).slice(0, 160)}.`
+    : "";
   status.textContent = cases.length > 0
-    ? `Сохранено дел: ${cases.length}. Строк чата: ${messageCount}.${progressText}`
-    : `Пока ничего не сохранено. Откройте панель апелляций Twitch.${progressText}`;
+    ? `Сохранено дел: ${cases.length}. Строк чата: ${messageCount}.${progressText}${errorText}`
+    : `Пока ничего не сохранено. Откройте панель апелляций Twitch.${progressText}${errorText}`;
   const scanEnabled = stored[AUTO_SCAN_KEY] !== false;
   toggleScanButton.textContent = scanEnabled ? "Приостановить автоскан" : "Продолжить автоскан";
   toggleScanButton.setAttribute("aria-pressed", scanEnabled ? "false" : "true");
@@ -78,6 +102,8 @@ clearButton.addEventListener("click", async () => {
   const keys = Object.keys(stored).filter((key) => (
     key.startsWith(STORAGE_PREFIX)
     || key.startsWith(SCAN_PROGRESS_PREFIX)
+    || key.startsWith(SCAN_ERROR_PREFIX)
+    || key.startsWith(SCAN_HEALTH_PREFIX)
     || key === LEGACY_STORAGE_KEY
   ));
   await chrome.storage.local.set({

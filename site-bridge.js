@@ -1,10 +1,14 @@
 (function runSiteBridge() {
   "use strict";
 
+  const CONTEXT_PING = "SUD_SASAVOTA_CONTEXT_PING";
+
   const LEGACY_STORAGE_KEY = "sudSasavotaPanelCasesV1";
   const ID_PREFIX = "sudSasavotaPanelCasesV2:id:";
   const LOGIN_PREFIX = "sudSasavotaPanelCasesV2:login:";
   const SCAN_PROGRESS_PREFIX = "sudSasavotaAutoScanProgressV1:login:";
+  const SCAN_ERROR_PREFIX = "sudSasavotaAutoScanErrorV1:login:";
+  const SCAN_HEALTH_PREFIX = "sudSasavotaAutoScanHealthV1:login:";
   const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
   const ARCHIVE_VERSION = 1;
   const MAX_ARCHIVED_CASES = 5_000;
@@ -17,6 +21,35 @@
   let sentEpoch = "";
   let sentBroadcasterId = "";
   let sentCaseSignatures = new Map();
+  let messageMutationQueue = Promise.resolve();
+
+  function enqueueMessageMutation(task) {
+    const pending = messageMutationQueue.then(task, task);
+    messageMutationQueue = pending.catch(() => undefined);
+    return pending;
+  }
+
+  function validEpoch(epoch) {
+    return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
+  }
+
+  function epochKey(prefix, identity, epoch) {
+    return validEpoch(epoch) ? `${prefix}${identity}:epoch:${epoch}` : "";
+  }
+
+  function matchingBindingEvidenceKey(key, binding) {
+    return key === LEGACY_STORAGE_KEY
+      || key === `${ID_PREFIX}${binding.broadcasterId}`
+      || key.startsWith(`${ID_PREFIX}${binding.broadcasterId}:epoch:`)
+      || key === `${LOGIN_PREFIX}${binding.broadcasterLogin}`
+      || key.startsWith(`${LOGIN_PREFIX}${binding.broadcasterLogin}:epoch:`)
+      || key === `${SCAN_PROGRESS_PREFIX}${binding.broadcasterLogin}`
+      || key.startsWith(`${SCAN_PROGRESS_PREFIX}${binding.broadcasterLogin}:epoch:`)
+      || key === `${SCAN_ERROR_PREFIX}${binding.broadcasterLogin}`
+      || key.startsWith(`${SCAN_ERROR_PREFIX}${binding.broadcasterLogin}:epoch:`)
+      || key === `${SCAN_HEALTH_PREFIX}${binding.broadcasterLogin}`
+      || key.startsWith(`${SCAN_HEALTH_PREFIX}${binding.broadcasterLogin}:epoch:`);
+  }
 
   function validAccountBinding(data) {
     const broadcasterId = typeof data?.broadcasterId === "string" ? data.broadcasterId.trim() : "";
@@ -53,7 +86,7 @@
     const broadcasterId = typeof value?.broadcasterId === "string" ? value.broadcasterId : "";
     const broadcasterLogin = typeof value?.broadcasterLogin === "string" ? value.broadcasterLogin : "";
     return value?.enabled === true
-      && epoch
+      && validEpoch(epoch)
       && /^\d{1,32}$/.test(broadcasterId)
       && /^[a-z0-9_]{2,25}$/.test(broadcasterLogin)
       && (!expectedBinding
@@ -181,17 +214,12 @@
     }
     syncing = true;
     try {
-      const idKey = `${ID_PREFIX}${binding.broadcasterId}`;
-      const loginKey = `${LOGIN_PREFIX}${binding.broadcasterLogin}`;
+      const idKey = epochKey(ID_PREFIX, binding.broadcasterId, captureEpoch);
+      const loginKey = epochKey(LOGIN_PREFIX, binding.broadcasterLogin, captureEpoch);
       const stored = await chrome.storage.local.get([idKey, loginKey]);
       if (generation !== operationGeneration) return;
       const idArchive = validArchive(stored[idKey], captureEpoch);
       const loginArchive = validArchive(stored[loginKey], captureEpoch);
-      const invalidKeys = [
-        stored[idKey] !== undefined && !idArchive ? idKey : null,
-        stored[loginKey] !== undefined && !loginArchive ? loginKey : null,
-      ].filter(Boolean);
-      if (invalidKeys.length > 0) await chrome.storage.local.remove(invalidKeys);
       const idCases = idArchive?.cases ?? [];
       const loginCases = loginArchive?.cases ?? [];
       const cases = mergeCases(idCases, loginCases);
@@ -244,60 +272,63 @@
     if (event.data?.source !== "sud-sasavota-site") return;
 
     if (event.data.type === "CLEAR_ALL_PANEL_CASES") {
-      invalidateActiveCapture();
-      void (async () => {
-        await disableCapture();
-        const stored = await chrome.storage.local.get(null);
-        const keys = Object.keys(stored).filter((key) => (
-          key === LEGACY_STORAGE_KEY
-          || key.startsWith(ID_PREFIX)
-          || key.startsWith(LOGIN_PREFIX)
-          || key.startsWith(SCAN_PROGRESS_PREFIX)
-        ));
-        await chrome.storage.local.remove(keys);
-      })().catch(() => undefined).then(() => {
+      void enqueueMessageMutation(async () => {
+        invalidateActiveCapture();
+        try {
+          await disableCapture();
+          const stored = await chrome.storage.local.get(null);
+          const keys = Object.keys(stored).filter((key) => (
+            key === LEGACY_STORAGE_KEY
+            || key.startsWith(ID_PREFIX)
+            || key.startsWith(LOGIN_PREFIX)
+            || key.startsWith(SCAN_PROGRESS_PREFIX)
+            || key.startsWith(SCAN_ERROR_PREFIX)
+            || key.startsWith(SCAN_HEALTH_PREFIX)
+          ));
+          await chrome.storage.local.remove(keys);
+        } finally {
           window.postMessage({
             source: "sud-sasavota-extension",
             type: "ALL_PANEL_CASES_CLEARED",
           }, window.location.origin);
-        });
+        }
+      }).catch(() => undefined);
       return;
     }
 
     if (event.data.type === "REQUEST_PANEL_CASES") {
       const binding = validBinding(event.data);
       if (!binding) return;
-      const generation = ++operationGeneration;
-      activeBinding = null;
-      activeCaptureEpoch = "";
-      queuedBinding = null;
-      resetSentCases();
-      void (async () => {
+      void enqueueMessageMutation(async () => {
+        const generation = ++operationGeneration;
+        activeBinding = null;
+        activeCaptureEpoch = "";
+        queuedBinding = null;
+        resetSentCases();
         const control = await enableCapture(binding, generation);
         if (!control || generation !== operationGeneration) return;
         activeBinding = binding;
         activeCaptureEpoch = control.epoch;
         await sendCases(binding, generation, control.epoch);
-      })().catch(() => undefined);
+      }).catch(() => undefined);
     } else if (event.data.type === "CLEAR_PANEL_CASES") {
       const binding = validAccountBinding(event.data);
       if (!binding) return;
-      invalidateActiveCapture();
-      void (async () => {
-        await disableCapture();
-        await chrome.storage.local.remove([
-          `${ID_PREFIX}${binding.broadcasterId}`,
-          `${LOGIN_PREFIX}${binding.broadcasterLogin}`,
-          `${SCAN_PROGRESS_PREFIX}${binding.broadcasterLogin}`,
-          LEGACY_STORAGE_KEY,
-        ]);
-      })().catch(() => undefined).then(() => {
-        window.postMessage({
-          source: "sud-sasavota-extension",
-          type: "PANEL_CASES_CLEARED",
-          broadcasterId: binding.broadcasterId,
-        }, window.location.origin);
-      });
+      void enqueueMessageMutation(async () => {
+        invalidateActiveCapture();
+        try {
+          await disableCapture();
+          const stored = await chrome.storage.local.get(null);
+          const keys = Object.keys(stored).filter((key) => matchingBindingEvidenceKey(key, binding));
+          await chrome.storage.local.remove(keys);
+        } finally {
+          window.postMessage({
+            source: "sud-sasavota-extension",
+            type: "PANEL_CASES_CLEARED",
+            broadcasterId: binding.broadcasterId,
+          }, window.location.origin);
+        }
+      }).catch(() => undefined);
     }
   });
 
@@ -311,13 +342,19 @@
       }
     }
     if (!activeBinding) return;
-    const idKey = `${ID_PREFIX}${activeBinding.broadcasterId}`;
-    const loginKey = `${LOGIN_PREFIX}${activeBinding.broadcasterLogin}`;
+    const idKey = epochKey(ID_PREFIX, activeBinding.broadcasterId, activeCaptureEpoch);
+    const loginKey = epochKey(LOGIN_PREFIX, activeBinding.broadcasterLogin, activeCaptureEpoch);
     if (changes[idKey] || changes[loginKey]) {
       void chrome.storage.local.get(CAPTURE_CONTROL_KEY).then((stored) => {
         const control = validCaptureControl(stored[CAPTURE_CONTROL_KEY], activeBinding);
         if (control) void sendCases(activeBinding, operationGeneration, control.epoch);
       });
     }
+  });
+
+  chrome.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== CONTEXT_PING) return undefined;
+    sendResponse({ ready: true, context: "site-bridge" });
+    return false;
   });
 })();

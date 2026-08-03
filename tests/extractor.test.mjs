@@ -99,6 +99,23 @@ appeal
   assert.equal(result.chat[29].text, "message-34");
 });
 
+test("preserves repeated identical Twitch messages as distinct chat rows", () => {
+  const container = {
+    children: [
+      { innerText: "13:44 ongodlevell: same message" },
+      { innerText: "13:44 ongodlevell: same message" },
+    ],
+  };
+  const result = extractor.findAccessibleChat(
+    { querySelector: () => container },
+    "ongodlevell",
+  );
+
+  assert.equal(result.chat.length, 2);
+  assert.equal(result.chat[0].text, "same message");
+  assert.equal(result.chat[1].text, "same message");
+});
+
 test("reads the current Twitch chat container and infers the ban moment", () => {
   const container = {
     children: [

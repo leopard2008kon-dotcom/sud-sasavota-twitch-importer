@@ -71,7 +71,10 @@ class MockElement {
 
 function loadHooks(elements, storageLocal = null) {
   const hooks = {};
-  const body = new MockElement({ rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 } });
+  const body = new MockElement({
+    text: "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1",
+    rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 },
+  });
   const documentElement = new MockElement({ rect: body.rect });
   const document = {
     body,
@@ -128,6 +131,7 @@ function loadHooks(elements, storageLocal = null) {
   Object.defineProperties(hooks, {
     __window: { value: window },
     __extractor: { value: extractor },
+    __document: { value: document },
   });
   return hooks;
 }
@@ -146,12 +150,14 @@ function createVirtualQueueEnvironment({
   failFirstClicksForIndex = -1,
   failClickCount = 0,
   clockStepMs = 0,
+  hydrationBodyText = "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1",
 }) {
   const hooks = {};
   const rowHeight = 60;
   const windowSize = Math.min(20, total);
-  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
-  const progressKey = "sudSasavotaAutoScanProgressV1:login:alpha";
+  const captureEpoch = stored.sudSasavotaPanelCaptureControlV1?.epoch;
+  const archiveKey = `sudSasavotaPanelCasesV2:login:alpha:epoch:${captureEpoch}`;
+  const progressKey = `sudSasavotaAutoScanProgressV1:login:alpha:epoch:${captureEpoch}`;
   let selectedIndex = Number.isInteger(initialSelectedIndex)
     ? Math.max(0, Math.min(initialSelectedIndex, total - 1))
     : startInDetail ? Math.min(63, total - 1) : -1;
@@ -224,7 +230,10 @@ function createVirtualQueueEnvironment({
     renderWindow();
   };
 
-  const body = new MockElement({ rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 } });
+  const body = new MockElement({
+    text: hydrationBodyText,
+    rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 },
+  });
   const documentElement = new MockElement({ rect: body.rect });
   const document = {
     body,
@@ -300,14 +309,17 @@ function createVirtualQueueEnvironment({
           pendingSelectedIndex = -1;
         }
       }
+      const incomplete = selectedIndex === failFirstClicksForIndex && clickCounts[selectedIndex] <= failClickCount;
       return selectedIndex < 0 ? null : ({
         nickname: `user_${String(selectedIndex).padStart(4, "0")}`,
-        appeal: selectedIndex === failFirstClicksForIndex && clickCounts[selectedIndex] <= failClickCount
-          ? "stale appeal"
-          : `appeal ${selectedIndex}`,
-        bannedAt: "13:44 · 03.08.26",
-        previousBans: selectedIndex % 5,
-        chat: [{ time: "13:44", author: "moderator", text: `message ${selectedIndex}` }],
+        appeal: `appeal ${selectedIndex}`,
+        bannedAt: incomplete ? undefined : "13:44 · 03.08.26",
+        previousBans: incomplete ? undefined : selectedIndex % 5,
+        chat: incomplete ? [] : [{
+          time: "13:44",
+          author: `user_${String(selectedIndex).padStart(4, "0")}`,
+          text: `message ${selectedIndex}`,
+        }],
         importedAt: new Date(selectedIndex + 1).toISOString(),
         requestHint: stickyRequestHint || `request-${selectedIndex}`,
       });
@@ -482,6 +494,7 @@ test("does not treat an unchanged detail panel as a successfully opened request"
 
 test("waits for Twitch's asynchronously loaded chat, ban date, and ban count to settle", async () => {
   const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Журналы чата (1)\nЗабанен: satropik 13:44 · 03.08.26\nБаны 3";
   const partial = {
     nickname: "ongodlevell",
     appeal: "67",
@@ -492,9 +505,9 @@ test("waits for Twitch's asynchronously loaded chat, ban date, and ban count to 
     ...partial,
     bannedAt: "13:44 · 03.08.26",
     previousBans: 3,
-    chat: [{ time: "13:44", author: "satropik", text: "банит ongodlevell" }],
+    chat: [{ time: "13:44", author: "ongodlevell", text: "message" }],
   };
-  const sequence = [partial, complete, complete, complete, complete];
+  const sequence = [partial, partial, partial, partial, partial, complete, complete, complete, complete];
   hooks.__extractor.extractCase = () => sequence.shift() ?? complete;
   hooks.__window.setTimeout = (callback) => {
     callback();
@@ -511,6 +524,134 @@ test("waits for Twitch's asynchronously loaded chat, ban date, and ban count to 
   assert.equal(result.bannedAt, "13:44 · 03.08.26");
 });
 
+test("waits for all 17 advertised chat rows instead of accepting the first hydrated row", async () => {
+  const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Журналы чата (17)\nЗабанен: satropik 13:44 · 03.08.26\nБаны 3";
+  const makeCase = (count) => ({
+    nickname: "slow_user",
+    appeal: "appeal",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 3,
+    chat: Array.from({ length: count }, (_, index) => ({
+      time: "13:44",
+      author: "slow_user",
+      text: `message ${index}`,
+    })),
+  });
+  const partial = makeCase(1);
+  const complete = makeCase(17);
+  const sequence = [partial, partial, partial, partial, partial, complete, complete, complete, complete];
+  hooks.__extractor.extractCase = () => sequence.shift() ?? complete;
+  hooks.__window.setTimeout = (callback) => {
+    callback();
+    return 1;
+  };
+
+  const result = await hooks.waitForDifferentCase("previous-case", { nickname: "slow_user" }, 5_000);
+  assert.equal(result.chat.length, 17);
+  assert.equal(hooks.detailHydrationReadiness(result).ready, true);
+});
+
+test("caps hydration readiness at the 30-row storage limit", () => {
+  const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Chat logs (48)\nBanned: 13:44 · 03.08.26\nBans 3";
+  const item = {
+    nickname: "large_chat",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 3,
+    chat: Array.from({ length: 30 }, (_, index) => ({ author: "large_chat", text: `message ${index}` })),
+  };
+
+  const readiness = hooks.detailHydrationReadiness(item);
+  assert.equal(readiness.requiredChatLines, 30);
+  assert.equal(readiness.ready, true);
+});
+
+test("gives a stale Chat logs (0) marker time to hydrate for the newly selected case", async () => {
+  const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Chat logs (0)\nBanned: 13:44 · 03.08.26\nBans 1";
+  const empty = {
+    nickname: "zero_then_one",
+    appeal: "appeal",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 1,
+    chat: [],
+  };
+  const hydrated = {
+    ...empty,
+    chat: [{ time: "13:44", author: "zero_then_one", text: "late message" }],
+  };
+  let polls = 0;
+  hooks.__extractor.extractCase = () => {
+    polls += 1;
+    // Regression: the old implementation accepted zero after 12 stable polls.
+    // Twitch can hydrate later than that, so the real row appears on poll 13.
+    if (polls <= 12) return empty;
+    hooks.__document.body.innerText = "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1";
+    return hydrated;
+  };
+  hooks.__window.setTimeout = (callback) => {
+    callback();
+    return 1;
+  };
+
+  const result = await hooks.waitForDifferentCase("previous-case", { nickname: "zero_then_one" }, 5_000);
+  assert.equal(result.chat.length, 1);
+  assert.ok(polls >= 16);
+});
+
+test("does not treat loaded ban facts as proof that the chat section is hydrated", () => {
+  const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Banned: moderator 13:44 · 03.08.26\nBans 3";
+  const readiness = hooks.detailHydrationReadiness({
+    nickname: "no_chat_marker",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 3,
+    chat: [],
+  });
+
+  assert.equal(readiness.ready, false);
+  assert.equal(readiness.blocking, true);
+});
+
+test("rejects a stale previous-case chat marker whose rows belong to another nickname", () => {
+  const hooks = loadHooks([]);
+  hooks.__document.body.innerText = "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1";
+  const readiness = hooks.detailHydrationReadiness({
+    nickname: "new_user",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 1,
+    chat: [{ time: "13:40", author: "old_user", text: "stale message" }],
+  });
+
+  assert.equal(readiness.ready, false);
+  assert.equal(readiness.blocking, true);
+});
+
+test("uses the row nickname instead of a truncated appeal or sticky URL id", () => {
+  const hooks = loadHooks([]);
+  assert.equal(hooks.matchesExpectedIdentity({
+    nickname: "same_user",
+    appeal: "full appeal text that differs from the queue preview",
+    requestHint: "sticky-old-id",
+  }, {
+    nickname: "same_user",
+    appeal: "truncated preview",
+    requestHint: "trusted-row-id",
+  }), true);
+});
+
+test("fails closed when a request row has only a potentially sticky URL id", () => {
+  const hooks = loadHooks([]);
+  assert.equal(hooks.matchesExpectedIdentity({
+    nickname: "unknown_user",
+    requestHint: "11",
+  }, {
+    nickname: "",
+    requestHint: "11",
+  }), false);
+});
+
 test("rejects stale detail evidence until the clicked row identity matches", async () => {
   const hooks = loadHooks([]);
   const stale = {
@@ -518,7 +659,7 @@ test("rejects stale detail evidence until the clicked row identity matches", asy
     appeal: "old appeal",
     bannedAt: "13:40 · 03.08.26",
     previousBans: 8,
-    chat: [{ time: "13:40", author: "moderator", text: "old" }],
+    chat: [{ time: "13:40", author: "old_user", text: "old" }],
     requestHint: "request-42",
   };
   const expected = {
@@ -527,7 +668,7 @@ test("rejects stale detail evidence until the clicked row identity matches", asy
     appeal: "new appeal",
     bannedAt: "13:44 · 03.08.26",
     previousBans: 1,
-    chat: [{ time: "13:44", author: "moderator", text: "new" }],
+    chat: [{ time: "13:44", author: "expected_user", text: "new" }],
   };
   const sequence = [stale, stale, stale, stale, expected, expected, expected, expected];
   hooks.__extractor.extractCase = () => sequence.shift() ?? expected;
@@ -606,7 +747,7 @@ test("detects any trusted request id before accepting an unverified nickname sna
 test("does not write a fresh no-id snapshot over one older trusted request", async () => {
   const now = Date.now();
   const controlKey = "sudSasavotaPanelCaptureControlV1";
-  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
+  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha:epoch:trusted-epoch";
   const oldCase = {
     nickname: "same_user",
     requestHint: "old-request",
@@ -660,7 +801,7 @@ test("does not write a fresh no-id snapshot over one older trusted request", asy
 test("persists removal of a legacy sticky-id duplicate after row verification", async () => {
   const now = Date.now();
   const controlKey = "sudSasavotaPanelCaptureControlV1";
-  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
+  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha:epoch:migration-epoch";
   const nicknameCase = {
     nickname: "same_user",
     appeal: "current appeal",
@@ -764,6 +905,155 @@ test("releases the scanner lock after a rejected bootstrap read so the next scan
   assert.equal(clicks[0], 1);
   assert.equal(stored[environment.progressKey].processed, 1);
   assert.equal(stored[environment.progressKey].complete, true);
+});
+
+test("stops autoscan retries when Chrome invalidates the extension context", async () => {
+  const invalidated = new Error("Extension context invalidated.");
+  const storageLocal = {
+    get: async () => { throw invalidated; },
+    set: async () => { throw invalidated; },
+    remove: async () => { throw invalidated; },
+  };
+  const hooks = loadHooks([], storageLocal);
+  let scheduledTimers = 0;
+  hooks.__window.setTimeout = () => {
+    scheduledTimers += 1;
+    return scheduledTimers;
+  };
+
+  await hooks.autoScanQueue();
+
+  assert.equal(hooks.isExtensionContextInvalidated(), true);
+  assert.equal(scheduledTimers, 0);
+});
+
+test("passive collection handles context invalidation without an unhandled retry loop", async () => {
+  const invalidated = new Error("Extension context invalidated.");
+  const storageLocal = {
+    get: async () => { throw invalidated; },
+    set: async () => { throw invalidated; },
+    remove: async () => { throw invalidated; },
+  };
+  const hooks = loadHooks([], storageLocal);
+  hooks.__extractor.extractCase = () => ({
+    nickname: "passive_user",
+    appeal: "appeal",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 1,
+    chat: [{ time: "13:44", author: "passive_user", text: "message" }],
+  });
+  let scheduledTimers = 0;
+  hooks.__window.setTimeout = (callback) => {
+    scheduledTimers += 1;
+    callback();
+    return scheduledTimers;
+  };
+
+  hooks.scheduleCollection(0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(hooks.isExtensionContextInvalidated(), true);
+  const timersAfterInvalidation = scheduledTimers;
+  hooks.scheduleCollection(0);
+  hooks.scheduleAutoScan(0);
+  assert.equal(scheduledTimers, timersAfterInvalidation);
+});
+
+test("passive collection never archives Twitch's transient Chat logs (0)", async () => {
+  const epoch = "passive-zero-epoch";
+  const archiveKey = `sudSasavotaPanelCasesV2:login:alpha:epoch:${epoch}`;
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch,
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60_000,
+    },
+  };
+  const storageLocal = {
+    get: async (keys) => Object.fromEntries(
+      (Array.isArray(keys) ? keys : [keys])
+        .filter((key) => key in stored)
+        .map((key) => [key, stored[key]]),
+    ),
+    set: async (values) => Object.assign(stored, values),
+    remove: async () => undefined,
+  };
+  const hooks = loadHooks([], storageLocal);
+  let item = {
+    nickname: "late_chat_user",
+    appeal: "appeal",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 1,
+    chat: [],
+  };
+  hooks.__extractor.extractCase = () => item;
+  hooks.__document.body.innerText = "Chat logs (0)\nBanned: 13:44 · 03.08.26\nBans 1";
+  const transientResult = await hooks.collectCurrent();
+  assert.equal(transientResult, null);
+  assert.equal(stored[archiveKey], undefined, "a transient zero must not be persisted passively");
+
+  item = {
+    ...item,
+    chat: [{ time: "13:44", author: "late_chat_user", text: "late message" }],
+  };
+  hooks.__document.body.innerText = "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1";
+  const hydratedResult = await hooks.collectCurrent();
+  assert.equal(hydratedResult.stored, true);
+  assert.equal(stored[archiveKey].cases[0].chat[0].text, "late message");
+});
+
+test("ignores version-2 progress and rescans evidence captured before hydration hardening", async () => {
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch: "progress-v3-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60_000,
+    },
+    "sudSasavotaAutoScanProgressV1:login:alpha:epoch:progress-v3-epoch": {
+      version: 2,
+      epoch: "progress-v3-epoch",
+      seenRowKeys: ["row:stale-complete"],
+      processed: 1,
+      complete: true,
+      updatedAt: Date.now(),
+    },
+  };
+  const clicks = new Uint16Array(1);
+  const environment = createVirtualQueueEnvironment({ total: 1, stored, clickCounts: clicks });
+
+  await environment.hooks.autoScanQueue();
+
+  assert.equal(clicks[0], 1);
+  assert.equal(stored[environment.progressKey].version, 3);
+  assert.equal(stored[environment.progressKey].processed, 1);
+  assert.equal(stored[environment.archiveKey].cases.length, 1);
+});
+
+test("does not save or mark a case seen before Twitch renders hydration markers", async () => {
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch: "no-markers-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60_000,
+    },
+  };
+  const clicks = new Uint16Array(1);
+  const environment = createVirtualQueueEnvironment({
+    total: 1,
+    stored,
+    clickCounts: clicks,
+    hydrationBodyText: "",
+    clockStepMs: 1_000,
+  });
+
+  await environment.hooks.autoScanQueue();
+
+  assert.equal(stored[environment.archiveKey], undefined);
+  assert.equal(stored[environment.progressKey].processed, 0);
+  assert.equal(stored[environment.progressKey].complete, false);
 });
 
 test("stores all plain Twitch rows when the page URL keeps one stale request id", async () => {
@@ -963,8 +1253,8 @@ test("traverses 2,000 virtualized Twitch rows exactly once and persists resumabl
       expiresAt: Date.now() + 60_000,
     },
   };
-  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
-  const progressKey = "sudSasavotaAutoScanProgressV1:login:alpha";
+  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha:epoch:virtual-epoch";
+  const progressKey = "sudSasavotaAutoScanProgressV1:login:alpha:epoch:virtual-epoch";
   const clickCounts = new Uint16Array(total);
   let archiveWrites = 0;
   let selectedIndex = -1;
@@ -1015,7 +1305,10 @@ test("traverses 2,000 virtualized Twitch rows exactly once and persists resumabl
   scroller.contains = (target) => visibleRows.includes(target);
   renderWindow();
 
-  const body = new MockElement({ rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 } });
+  const body = new MockElement({
+    text: "Chat logs (1)\nBanned: 13:44 · 03.08.26\nBans 1",
+    rect: { left: 0, top: 0, right: 1_920, bottom: 1_080, width: 1_920, height: 1_080 },
+  });
   const documentElement = new MockElement({ rect: body.rect });
   const document = {
     body,
@@ -1057,7 +1350,11 @@ test("traverses 2,000 virtualized Twitch rows exactly once and persists resumabl
       appeal: `appeal ${selectedIndex}`,
       bannedAt: "13:44 · 03.08.26",
       previousBans: selectedIndex % 5,
-      chat: [{ time: "13:44", author: "moderator", text: `message ${selectedIndex}` }],
+      chat: [{
+        time: "13:44",
+        author: `user_${String(selectedIndex).padStart(4, "0")}`,
+        text: `message ${selectedIndex}`,
+      }],
       importedAt: new Date(0).toISOString(),
       requestHint: `request-${selectedIndex}`,
     }),

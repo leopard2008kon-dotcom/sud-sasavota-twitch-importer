@@ -3,17 +3,38 @@ const DEFAULTS = {
 };
 const STORAGE_PREFIX = "sudSasavotaPanelCasesV2:";
 const SCAN_PROGRESS_PREFIX = "sudSasavotaAutoScanProgressV1:";
+const SCAN_ERROR_PREFIX = "sudSasavotaAutoScanErrorV1:";
+const SCAN_HEALTH_PREFIX = "sudSasavotaAutoScanHealthV1:";
 const LEGACY_STORAGE_KEY = "sudSasavotaPanelCasesV1";
+const EVIDENCE_PREFIXES = [
+  STORAGE_PREFIX,
+  SCAN_PROGRESS_PREFIX,
+  SCAN_ERROR_PREFIX,
+  SCAN_HEALTH_PREFIX,
+];
 const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
-const ARCHIVE_VERSION = 1;
-const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
 const EXPIRY_ALARM = "sudSasavotaEvidenceExpiryV1";
+const CONTEXT_PING = "SUD_SASAVOTA_CONTEXT_PING";
+const CONTENT_SCRIPT_URLS = [
+  "https://www.twitch.tv/*unban-requests*",
+  "https://dashboard.twitch.tv/*unban-requests*",
+  "https://sud-sasavota.vercel.app/*",
+];
+const BOOTSTRAP_COOLDOWN_MS = 5_000;
+const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
+let bootstrapPromise = null;
+let lastBootstrapAt = 0;
+let prunePromise = null;
+let pruneRequested = false;
 
-function validControl(value, now = Date.now()) {
+function validEpoch(epoch) {
+  return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
+}
+
+function validCaptureControl(value, now = Date.now()) {
   const expiresAt = Number(value?.expiresAt);
   return value?.enabled === true
-    && typeof value.epoch === "string"
-    && value.epoch
+    && validEpoch(value.epoch)
     && typeof value.broadcasterId === "string"
     && /^\d{1,32}$/.test(value.broadcasterId)
     && typeof value.broadcasterLogin === "string"
@@ -21,35 +42,26 @@ function validControl(value, now = Date.now()) {
     && Number.isFinite(expiresAt)
     && expiresAt > now
     && expiresAt <= now + EVIDENCE_TTL_MS
-    ? {
-        epoch: value.epoch,
-        expiresAt,
-        broadcasterId: value.broadcasterId,
-        broadcasterLogin: value.broadcasterLogin,
-      }
+    ? { epoch: value.epoch, expiresAt }
     : null;
 }
 
-function validArchive(value, control, now = Date.now()) {
-  const expiresAt = Number(value?.expiresAt);
-  return Boolean(control)
-    && value?.version === ARCHIVE_VERSION
-    && value.epoch === control.epoch
-    && Array.isArray(value.cases)
-    && Number.isFinite(expiresAt)
-    && expiresAt > now
-    && expiresAt <= control.expiresAt;
+function evidenceEpoch(key) {
+  if (!EVIDENCE_PREFIXES.some((prefix) => key.startsWith(prefix))) return null;
+  const marker = ":epoch:";
+  const markerIndex = key.lastIndexOf(marker);
+  if (markerIndex < 0) return "";
+  const identityStart = EVIDENCE_PREFIXES.find((prefix) => key.startsWith(prefix))?.length ?? 0;
+  const epoch = key.slice(markerIndex + marker.length);
+  return markerIndex > identityStart && validEpoch(epoch) ? epoch : "";
 }
 
-function validScanProgress(value, control, now = Date.now()) {
-  const updatedAt = Number(value?.updatedAt);
-  return Boolean(control)
-    && value?.version === 1
-    && value.epoch === control.epoch
-    && Array.isArray(value.seenRowKeys)
-    && Number.isFinite(updatedAt)
-    && updatedAt <= now + 60_000
-    && updatedAt > now - EVIDENCE_TTL_MS;
+function sameControlSnapshot(left, right) {
+  return left?.enabled === right?.enabled
+    && left?.epoch === right?.epoch
+    && left?.expiresAt === right?.expiresAt
+    && left?.broadcasterId === right?.broadcasterId
+    && left?.broadcasterLogin === right?.broadcasterLogin;
 }
 
 async function scheduleExpiryAlarm(stored) {
@@ -67,29 +79,45 @@ async function scheduleExpiryAlarm(stored) {
 
 async function pruneExpiredEvidence() {
   const stored = await chrome.storage.local.get(null);
-  const now = Date.now();
-  const control = validControl(stored[CAPTURE_CONTROL_KEY], now);
-  const keys = Object.entries(stored).flatMap(([key, value]) => {
-    if (key === LEGACY_STORAGE_KEY) return [key];
-    if (key.startsWith(SCAN_PROGRESS_PREFIX)) {
-      return validScanProgress(value, control, now) ? [] : [key];
-    }
-    if (!key.startsWith(STORAGE_PREFIX)) return [];
-    return validArchive(value, control, now) ? [] : [key];
+  const controlSnapshot = stored[CAPTURE_CONTROL_KEY];
+  const control = validCaptureControl(controlSnapshot);
+  const staleKeys = Object.keys(stored).filter((key) => {
+    if (key === LEGACY_STORAGE_KEY) return true;
+    const epoch = evidenceEpoch(key);
+    if (epoch === null) return false;
+    // Current-epoch values are never removed from a background snapshot. All
+    // readers validate their contents; deletion becomes safe after epoch
+    // rotation because a new writer uses a physically different key.
+    return !epoch || !control || epoch !== control.epoch;
   });
-  if (keys.length > 0) await chrome.storage.local.remove(keys);
-
-  const rawControl = stored[CAPTURE_CONTROL_KEY];
-  if (rawControl?.enabled === true && !control) {
-    await chrome.storage.local.set({
-      [CAPTURE_CONTROL_KEY]: { enabled: false, epoch: crypto.randomUUID(), expiresAt: 0 },
-    });
+  if (staleKeys.length > 0) {
+    const confirmed = await chrome.storage.local.get(CAPTURE_CONTROL_KEY);
+    if (!sameControlSnapshot(controlSnapshot, confirmed[CAPTURE_CONTROL_KEY])) {
+      pruneRequested = true;
+      return;
+    }
+    await chrome.storage.local.remove(staleKeys);
+    for (const key of staleKeys) delete stored[key];
   }
-  await scheduleExpiryAlarm(await chrome.storage.local.get(null));
+  await scheduleExpiryAlarm(stored);
+}
+
+function schedulePrune() {
+  pruneRequested = true;
+  if (prunePromise) return prunePromise;
+  prunePromise = (async () => {
+    while (pruneRequested) {
+      pruneRequested = false;
+      await pruneExpiredEvidence();
+    }
+  })()
+    .catch((error) => console.error("[Sud Twitch Importer] Evidence cleanup failed", error))
+    .finally(() => { prunePromise = null; });
+  return prunePromise;
 }
 
 async function initializeExtension() {
-  await pruneExpiredEvidence();
+  await schedulePrune();
   const stored = await chrome.storage.local.get(Object.keys(DEFAULTS));
   const missing = Object.fromEntries(
     Object.entries(DEFAULTS).filter(([key]) => stored[key] === undefined),
@@ -97,25 +125,67 @@ async function initializeExtension() {
   if (Object.keys(missing).length > 0) await chrome.storage.local.set(missing);
 }
 
+async function recoverInvalidatedContentScripts() {
+  if (!chrome.tabs?.query || !chrome.tabs?.sendMessage || !chrome.tabs?.reload) return;
+  const tabs = await chrome.tabs.query({ url: CONTENT_SCRIPT_URLS });
+  await Promise.all(tabs.map(async (tab) => {
+    if (!Number.isInteger(tab.id) || tab.status === "loading" || tab.discarded === true) return;
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await chrome.tabs.sendMessage(tab.id, { type: CONTEXT_PING });
+        if (response?.ready === true) return;
+        lastError = new Error("Content-script did not confirm readiness");
+      } catch (error) {
+        lastError = error;
+      }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    console.info("[Sud Twitch Importer] Recovering an invalidated content-script", {
+      tabId: tab.id,
+      reason: String(lastError?.message || lastError || "No response").slice(0, 160),
+    });
+    await chrome.tabs.reload(tab.id);
+  }));
+}
+
+async function bootstrapExtension() {
+  await initializeExtension();
+  await recoverInvalidatedContentScripts();
+}
+
+function scheduleBootstrap() {
+  if (bootstrapPromise || Date.now() - lastBootstrapAt < BOOTSTRAP_COOLDOWN_MS) return;
+  lastBootstrapAt = Date.now();
+  bootstrapPromise = bootstrapExtension()
+    .catch((error) => console.error("[Sud Twitch Importer] Extension bootstrap failed", error))
+    .finally(() => { bootstrapPromise = null; });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  void initializeExtension();
+  scheduleBootstrap();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void pruneExpiredEvidence();
+  scheduleBootstrap();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === EXPIRY_ALARM) void pruneExpiredEvidence();
+  if (alarm.name === EXPIRY_ALARM) void schedulePrune();
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   if (
     changes[CAPTURE_CONTROL_KEY]
-    || Object.keys(changes).some((key) => key.startsWith(STORAGE_PREFIX))
-    || Object.keys(changes).some((key) => key.startsWith(SCAN_PROGRESS_PREFIX))
+    || changes[LEGACY_STORAGE_KEY]
+    || Object.keys(changes).some((key) => EVIDENCE_PREFIXES.some((prefix) => key.startsWith(prefix)))
   ) {
-    void pruneExpiredEvidence();
+    void schedulePrune();
   }
 });
+
+// A manually reloaded/unpacked extension starts a fresh worker without
+// reinjecting content scripts into already open tabs. A health-check avoids
+// leaving those tabs with a dead `Extension context invalidated` script.
+scheduleBootstrap();

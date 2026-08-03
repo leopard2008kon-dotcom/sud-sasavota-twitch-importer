@@ -20,12 +20,15 @@
   const broadcasterLogin = broadcasterLoginFromPath(location.pathname);
   if (!/^[a-z0-9_]{2,25}$/.test(broadcasterLogin)) return;
 
-  const STORAGE_KEY = `sudSasavotaPanelCasesV2:login:${broadcasterLogin}`;
+  const STORAGE_PREFIX = `sudSasavotaPanelCasesV2:login:${broadcasterLogin}:epoch:`;
   const AUTO_SCAN_KEY = "sudSasavotaAutoScanV1";
-  const AUTO_SCAN_PROGRESS_KEY = `sudSasavotaAutoScanProgressV1:login:${broadcasterLogin}`;
+  const AUTO_SCAN_PROGRESS_PREFIX = `sudSasavotaAutoScanProgressV1:login:${broadcasterLogin}:epoch:`;
   const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
+  const SCAN_ERROR_PREFIX = `sudSasavotaAutoScanErrorV1:login:${broadcasterLogin}:epoch:`;
+  const SCAN_HEALTH_PREFIX = `sudSasavotaAutoScanHealthV1:login:${broadcasterLogin}:epoch:`;
+  const CONTEXT_PING = "SUD_SASAVOTA_CONTEXT_PING";
   const ARCHIVE_VERSION = 1;
-  const SCAN_PROGRESS_VERSION = 2;
+  const SCAN_PROGRESS_VERSION = 3;
   const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
   const SCAN_CLICK_DELAY_MS = 750;
   const SCAN_SCROLL_DELAY_MS = 900;
@@ -42,6 +45,33 @@
   let autoScanTimer = 0;
   let activeCaptureEpoch = null;
   let autoScanRunId = 0;
+  let extensionContextInvalidated = false;
+  let pageObserver = null;
+
+  function validEpoch(epoch) {
+    return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
+  }
+
+  function epochKey(prefix, epoch) {
+    return validEpoch(epoch) ? `${prefix}${epoch}` : "";
+  }
+
+  function isInvalidatedContextError(error) {
+    return /extension context invalidated|context invalidated/i.test(String(error?.message || error || ""));
+  }
+
+  function markExtensionContextInvalidated(error) {
+    if (!isInvalidatedContextError(error)) return false;
+    extensionContextInvalidated = true;
+    autoScanRunId += 1;
+    window.clearTimeout(debounceTimer);
+    window.clearTimeout(autoScanTimer);
+    debounceTimer = 0;
+    autoScanTimer = 0;
+    pageObserver?.disconnect?.();
+    console.info("[Sud Twitch Importer] Waiting for background tab recovery after extension reload");
+    return true;
+  }
 
   function validCaptureControl(value, now = Date.now()) {
     if (!value || typeof value !== "object" || value.enabled !== true) return null;
@@ -50,7 +80,7 @@
     const captureBroadcasterLogin = typeof value.broadcasterLogin === "string"
       ? value.broadcasterLogin.toLowerCase()
       : "";
-    return epoch
+    return validEpoch(epoch)
       && captureBroadcasterLogin === broadcasterLogin
       && Number.isFinite(expiresAt)
       && expiresAt > now
@@ -187,15 +217,16 @@
   async function storeCases(items, expectedRunId = null, options = {}) {
     if (!Array.isArray(items) || items.length === 0) return false;
     if (expectedRunId !== null && expectedRunId !== autoScanRunId) return false;
-    const stored = await chrome.storage.local.get([STORAGE_KEY, CAPTURE_CONTROL_KEY]);
-    const control = validCaptureControl(stored[CAPTURE_CONTROL_KEY]);
+    const controlState = await chrome.storage.local.get(CAPTURE_CONTROL_KEY);
+    const control = validCaptureControl(controlState[CAPTURE_CONTROL_KEY]);
     if (!control) {
       activeCaptureEpoch = null;
-      await chrome.storage.local.remove(STORAGE_KEY);
       return false;
     }
+    const storageKey = epochKey(STORAGE_PREFIX, control.epoch);
+    const stored = await chrome.storage.local.get(storageKey);
     activeCaptureEpoch = control.epoch;
-    const archive = validArchive(stored[STORAGE_KEY], control.epoch);
+    const archive = validArchive(stored[storageKey], control.epoch);
     let nextCases = fitArchiveToByteBudget(archive?.cases ?? []);
     let changed = false;
     let latestFingerprint = "";
@@ -238,7 +269,7 @@
       return false;
     }
     await chrome.storage.local.set({
-      [STORAGE_KEY]: {
+      [storageKey]: {
         version: ARCHIVE_VERSION,
         epoch: control.epoch,
         expiresAt: Math.min(control.expiresAt, Date.now() + EVIDENCE_TTL_MS),
@@ -253,24 +284,38 @@
     return storeCases([item]);
   }
 
-  async function collectCurrent() {
+  async function collectCurrent(options = {}) {
     const extracted = globalThis.SudPanelExtractor.extractCase(document, location);
     const item = unverifiedSnapshot(extracted);
     if (!item) return null;
+    const hydration = detailHydrationReadiness(item);
+    if (
+      hydration.blocking
+      || (hydration.expectedChatCount === 0 && options.allowSettledZero !== true)
+    ) return null;
     const stored = await storeCase(item);
     return { item, stored };
   }
 
   async function storedCaseKeys(expectedEpoch) {
-    const stored = await chrome.storage.local.get(STORAGE_KEY);
-    const archive = validArchive(stored[STORAGE_KEY], expectedEpoch);
+    const storageKey = epochKey(STORAGE_PREFIX, expectedEpoch);
+    if (!storageKey) return new Set();
+    const stored = await chrome.storage.local.get(storageKey);
+    const archive = validArchive(stored[storageKey], expectedEpoch);
     return new Set((archive?.cases ?? []).map(caseStorageKey));
   }
 
   function scheduleCollection(delay = 700) {
+    if (extensionContextInvalidated) return;
     window.clearTimeout(debounceTimer);
     debounceTimer = window.setTimeout(() => {
-      if (!autoScanStarted) void collectCurrent();
+      debounceTimer = 0;
+      if (extensionContextInvalidated || autoScanStarted) return;
+      void collectCurrent().catch((error) => {
+        if (!markExtensionContextInvalidated(error)) {
+          console.error("[Sud Twitch Importer] Passive collection failed", error);
+        }
+      });
     }, delay);
   }
 
@@ -422,12 +467,71 @@
     if (!item) return false;
     const expectedNickname = String(expectedIdentity?.nickname || "").toLowerCase();
     const expectedRequestHint = String(expectedIdentity?.requestHint || "");
-    const expectedAppeal = globalThis.SudPanelExtractor.normalize(expectedIdentity?.appeal || "").toLowerCase();
     if (!expectedNickname && !expectedRequestHint) return false;
-    if (expectedNickname && String(item.nickname || "").toLowerCase() !== expectedNickname) return false;
-    if (expectedRequestHint && String(item.requestHint || "") !== expectedRequestHint) return false;
-    if (expectedAppeal && globalThis.SudPanelExtractor.normalize(item.appeal || "").toLowerCase() !== expectedAppeal) return false;
-    return true;
+    // Twitch can shorten the appeal in the queue while showing the full text
+    // in the detail panel. The URL id can also remain sticky in Mod View.
+    // A pending unban queue has only one request per nickname, so a changed
+    // detail nickname is the strongest stable signal available for plain rows.
+    if (expectedNickname) return String(item.nickname || "").toLowerCase() === expectedNickname;
+    // A URL-only id is not sufficient in Twitch Mod View: its query string can
+    // remain unchanged while a different request is shown.
+    return false;
+  }
+
+  function detailHydrationReadiness(item) {
+    const bodyText = globalThis.SudPanelExtractor.normalize(document.body?.innerText || "");
+    const chatCountMatch = bodyText.match(/(?:\u0416\u0443\u0440\u043d\u0430\u043b\u044b\s+\u0447\u0430\u0442\u0430|Chat logs)\s*\((\d+)\)/i);
+    const expectedChatCount = chatCountMatch ? Number(chatCountMatch[1]) : null;
+    const pageShowsBanDate = /(?:\u0417\u0430\u0431\u0430\u043d\u0435\u043d|Banned):?[\s\S]{0,80}?\d{1,2}:\d{2}\s*[\u2022\u00b7]\s*\d{2}\.\d{2}\.\d{2,4}/i.test(bodyText);
+    const pageShowsBanCount = /(?:\u0411\u0430\u043d\u044b|Bans)\s+\d{1,4}(?:\s|$)/i.test(bodyText);
+    if (expectedChatCount === null || !pageShowsBanDate || !pageShowsBanCount) {
+      return { ready: false, blocking: true, expectedChatCount: null, requiredChatLines: null };
+    }
+    const requiredChatLines = expectedChatCount === null
+      ? null
+      : Math.min(expectedChatCount, MAX_CHAT_LINES);
+    const chat = Array.isArray(item?.chat) ? item.chat : [];
+    const expectedNickname = String(item?.nickname || "").toLowerCase();
+    const chatIdentityReady = requiredChatLines === 0 || chat.some((line) => (
+      String(line?.author || "").toLowerCase() === expectedNickname
+    ));
+    const chatReady = chat.length >= requiredChatLines && chatIdentityReady;
+    const dateReady = Boolean(item?.bannedAt);
+    const bansReady = item?.previousBans !== undefined;
+    const ready = chatReady && dateReady && bansReady;
+    return { ready, blocking: !ready, expectedChatCount, requiredChatLines };
+  }
+
+  async function markScanHealthy() {
+    const key = epochKey(SCAN_HEALTH_PREFIX, activeCaptureEpoch);
+    if (!key) return;
+    await chrome.storage.local.set({
+      [key]: {
+        version: 1,
+        epoch: activeCaptureEpoch || "",
+        occurredAt: Date.now(),
+      },
+    });
+  }
+
+  async function reportScanError(error, stage) {
+    const diagnostic = {
+      version: 1,
+      epoch: activeCaptureEpoch || "",
+      stage,
+      name: String(error?.name || "Error").slice(0, 80),
+      message: String(error?.message || error || "Unknown error").slice(0, 240),
+      occurredAt: Date.now(),
+    };
+    console.error("[Sud Twitch Importer] Auto-scan failed", diagnostic, error);
+    try {
+      const key = epochKey(SCAN_ERROR_PREFIX, activeCaptureEpoch);
+      if (key) await chrome.storage.local.set({ [key]: diagnostic });
+    } catch (storageError) {
+      // The console record remains available when an extension update has
+      // invalidated this content-script and storage can no longer be reached.
+      console.error("[Sud Twitch Importer] Could not persist scan diagnostics", storageError);
+    }
   }
 
   function discoverRequestTargets(scroller = findRequestListScroller()) {
@@ -484,8 +588,9 @@
   }
 
   async function loadScanProgress(control) {
-    const stored = await chrome.storage.local.get(AUTO_SCAN_PROGRESS_KEY);
-    const value = stored[AUTO_SCAN_PROGRESS_KEY];
+    const progressKey = epochKey(AUTO_SCAN_PROGRESS_PREFIX, control.epoch);
+    const stored = await chrome.storage.local.get(progressKey);
+    const value = stored[progressKey];
     if (value?.version !== SCAN_PROGRESS_VERSION || value.epoch !== control.epoch || !Array.isArray(value.seenRowKeys)) {
       return newScanProgress(control);
     }
@@ -504,8 +609,10 @@
     if (expectedRunId !== null && expectedRunId !== autoScanRunId) return false;
     if (!await currentCapture(control.epoch)) return false;
     if (expectedRunId !== null && expectedRunId !== autoScanRunId) return false;
+    const progressKey = epochKey(AUTO_SCAN_PROGRESS_PREFIX, control.epoch);
+    if (!progressKey) return false;
     await chrome.storage.local.set({
-      [AUTO_SCAN_PROGRESS_KEY]: {
+      [progressKey]: {
         ...progress,
         version: SCAN_PROGRESS_VERSION,
         epoch: control.epoch,
@@ -559,13 +666,37 @@
             candidateFingerprint = itemFingerprint;
             stablePolls = 1;
           }
-          if (stablePolls >= 4) return resolve(bestItem);
+          const hydration = detailHydrationReadiness(bestItem);
+          // Twitch may briefly render `Chat logs (0)` before the real history
+          // arrives. Zero-chat cases are therefore accepted only after the
+          // complete timeout; a non-zero hydrated case may finish early.
+          if (hydration.ready && hydration.expectedChatCount > 0 && stablePolls >= 4) {
+            return resolve(bestItem);
+          }
         }
         if (Date.now() - startedAt >= timeout) return resolve(bestItem);
         window.setTimeout(check, 180);
       };
       window.setTimeout(check, 260);
     });
+  }
+
+  async function enrichCapturedCase(item, expectedIdentity) {
+    if (!item) return null;
+    let enriched = item;
+    let stablePolls = 0;
+    let previousEnrichedFingerprint = fingerprint(enriched);
+    for (let poll = 0; poll < 4; poll += 1) {
+      await delay(240);
+      const candidate = globalThis.SudPanelExtractor.extractCase(document, location);
+      if (!matchesExpectedIdentity(candidate, expectedIdentity)) continue;
+      enriched = mergeCapturedCase(enriched, candidate);
+      const nextFingerprint = fingerprint(enriched);
+      stablePolls = nextFingerprint === previousEnrichedFingerprint ? stablePolls + 1 : 0;
+      previousEnrichedFingerprint = nextFingerprint;
+      if (detailHydrationReadiness(enriched).ready && stablePolls >= 2) break;
+    }
+    return enriched;
   }
 
   async function safelyActivateTarget(entry, scroller, control, runId) {
@@ -608,8 +739,9 @@
   }
 
   async function autoScanQueue() {
-    if (autoScanStarted) return;
+    if (autoScanStarted || extensionContextInvalidated) return;
     autoScanStarted = true;
+    let scanStage = "bootstrap";
     try {
       const stored = await chrome.storage.local.get([AUTO_SCAN_KEY, CAPTURE_CONTROL_KEY]);
       if (stored[AUTO_SCAN_KEY] === false) return;
@@ -617,6 +749,7 @@
       if (!control) return;
       activeCaptureEpoch = control.epoch;
       const runId = ++autoScanRunId;
+      scanStage = "collect-current";
 
       const initialCapture = await collectCurrent();
       const initialItem = initialCapture?.item ?? null;
@@ -636,6 +769,7 @@
       autoScanAttempts = 0;
 
       const progress = await loadScanProgress(control);
+      scanStage = "scan-queue";
       const seen = new Set(progress.seenRowKeys);
       const queuedKeys = new Set();
       const pendingBatch = [];
@@ -695,9 +829,14 @@
             failures.set(next.key, (failures.get(next.key) || 0) + 1);
             continue;
           }
-          const extractedItem = await waitForDifferentCase(previousFingerprint, expectedIdentity, 5_000);
+          const capturedItem = await waitForDifferentCase(previousFingerprint, expectedIdentity, 5_000);
           if (runId !== autoScanRunId || !await currentCapture(control.epoch)) break;
-          const item = verifiedSnapshot(extractedItem, expectedIdentity);
+          scanStage = "enrich-case";
+          const extractedItem = await enrichCapturedCase(capturedItem, expectedIdentity);
+          scanStage = "scan-queue";
+          const item = detailHydrationReadiness(extractedItem).blocking
+            ? null
+            : verifiedSnapshot(extractedItem, expectedIdentity);
           if (!item) {
             failures.set(next.key, (failures.get(next.key) || 0) + 1);
           } else {
@@ -736,11 +875,14 @@
         progress.seenRowKeys = Array.from(seen);
         progress.processed = seen.size;
         await saveScanProgress(control, progress, runId);
+        await markScanHealthy();
       }
-    } catch {
+    } catch (error) {
       autoScanAttempts += 1;
+      if (!markExtensionContextInvalidated(error)) await reportScanError(error, scanStage);
     } finally {
       autoScanStarted = false;
+      if (extensionContextInvalidated) return;
       try {
         const settings = await chrome.storage.local.get(AUTO_SCAN_KEY);
         const nextControl = await currentCapture();
@@ -750,14 +892,14 @@
             : 30_000;
           scheduleAutoScan(retryDelay);
         }
-      } catch {
-        scheduleAutoScan(2_500);
+      } catch (error) {
+        if (!markExtensionContextInvalidated(error)) scheduleAutoScan(2_500);
       }
     }
   }
 
   function scheduleAutoScan(delay = 500) {
-    if (autoScanStarted || autoScanTimer) return;
+    if (extensionContextInvalidated || autoScanStarted || autoScanTimer) return;
     autoScanTimer = window.setTimeout(() => {
       autoScanTimer = 0;
       void autoScanQueue();
@@ -769,7 +911,10 @@
       autoScanQueue,
       broadcasterLoginFromPath,
       caseStorageKey,
+      collectCurrent,
+      detailHydrationReadiness,
       discoverRequestTargets,
+      enrichCapturedCase,
       hasTrustedNicknameCase,
       fitArchiveToByteBudget,
       fitCaseToByteBudget,
@@ -779,6 +924,10 @@
       looksLikeRequestRowButton,
       stableTargetKey,
       matchesExpectedIdentity,
+      isExtensionContextInvalidated: () => extensionContextInvalidated,
+      isInvalidatedContextError,
+      scheduleAutoScan,
+      scheduleCollection,
       storeCases,
       unverifiedSnapshot,
       verifiedSnapshot,
@@ -788,7 +937,13 @@
     });
   }
 
-  const observer = new MutationObserver(() => {
+  chrome.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== CONTEXT_PING) return undefined;
+    sendResponse({ ready: true, context: "twitch-panel" });
+    return false;
+  });
+
+  pageObserver = new MutationObserver(() => {
     scheduleCollection();
     scheduleAutoScan();
   });
@@ -816,7 +971,7 @@
       if (nextEpoch && !autoScanStarted) scheduleAutoScan(100);
     }
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  pageObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) scheduleAutoScan(100);
   });
