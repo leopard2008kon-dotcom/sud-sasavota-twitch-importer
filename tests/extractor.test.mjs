@@ -17,6 +17,20 @@ test("parses the ban timestamp shown by Twitch", () => {
   assert.match(result.bannedAtIso, /^2026-07-28T/);
 });
 
+test("reads the previous-ban count only from Twitch's visible summary row", () => {
+  const records = [
+    { text: "Забанен", x: 710, y: 90, bottom: 110, width: 70, height: 20 },
+    { text: "Баны", x: 1_250, y: 90, bottom: 110, width: 55, height: 20 },
+    { text: "3", x: 1_255, y: 118, bottom: 138, width: 12, height: 20 },
+    { text: "Отстранения", x: 1_490, y: 90, bottom: 110, width: 110, height: 20 },
+    { text: "Журналы чата (17)", x: 325, y: 170, bottom: 190, width: 160, height: 20 },
+    { text: "Баны", x: 325, y: 250, bottom: 270, width: 55, height: 20 },
+    { text: "9999", x: 325, y: 278, bottom: 298, width: 40, height: 20 },
+  ];
+  assert.equal(extractor.findPreviousBans(records), 3);
+  assert.equal(extractor.findPreviousBans(records.slice(4)), undefined);
+});
+
 test("removes the Twitch timestamp and nickname from a chat row", () => {
   assert.equal(
     extractor.stripChatPrefix("03:44 kostasmostas: сообщение из чата", "kostasmostas"),

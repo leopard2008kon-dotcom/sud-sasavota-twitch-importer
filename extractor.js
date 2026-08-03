@@ -94,6 +94,37 @@
     };
   }
 
+  function findPreviousBans(records) {
+    const chatTab = records
+      .filter((record) => /^(Журналы чата|Chat logs)/i.test(record.text))
+      .sort((a, b) => a.y - b.y)[0];
+    const summaryLabels = records.filter((record) => (
+      /^(Забанен:?|Banned:?)$/i.test(record.text)
+      || /^(Отстранения|Suspensions)$/i.test(record.text)
+    ));
+    const banLabels = records
+      .filter((record) => /^(Баны|Bans)$/i.test(record.text))
+      .filter((record) => record.x > 250)
+      .filter((record) => !chatTab || record.y < chatTab.y)
+      .filter((record) => summaryLabels.some((summary) => Math.abs(summary.y - record.y) <= 90))
+      .sort((a, b) => a.height - b.height || a.y - b.y);
+
+    for (const label of banLabels) {
+      const candidates = records
+        .filter((record) => /^\d{1,4}$/.test(record.text))
+        .filter((record) => record.y >= label.bottom - 2 && record.y - label.bottom <= 60)
+        .filter((record) => {
+          const center = record.x + record.width / 2;
+          return center >= label.x - 30 && center <= label.x + label.width + 70;
+        })
+        .sort((a, b) => (a.y - label.bottom) - (b.y - label.bottom));
+      if (candidates.length === 0) continue;
+      const count = Number(candidates[0].text);
+      if (Number.isSafeInteger(count)) return count;
+    }
+    return undefined;
+  }
+
   function parsePanelText(text, href) {
     const lines = String(text ?? "").split(/\r?\n/).map(normalize).filter(Boolean);
     const accountIndex = lines.findIndex((line) => /Учетная запись создана/i.test(line));
@@ -297,6 +328,7 @@
     const accessibleHistory = findAccessibleChat(document, nickname);
     const detectedChat = accessibleHistory.chat.length > 0 ? accessibleHistory.chat : findChat(document, records, nickname);
     const chat = detectedChat.length > 0 ? detectedChat : fallback.chat;
+    const previousBans = findPreviousBans(records);
     const ban = fallback.bannedAt
       ? { bannedAt: fallback.bannedAt, bannedAtIso: fallback.bannedAtIso }
       : accessibleHistory.bannedAt
@@ -309,6 +341,7 @@
       nickname,
       appeal,
       ...ban,
+      previousBans,
       chat,
       importedAt: new Date().toISOString(),
       requestHint: fallback.requestHint,
@@ -318,6 +351,7 @@
   global.SudPanelExtractor = Object.freeze({
     extractCase,
     findAccessibleChat,
+    findPreviousBans,
     normalize,
     parseBanDate,
     parseChatRow,
