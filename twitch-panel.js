@@ -25,7 +25,7 @@
   const AUTO_SCAN_PROGRESS_KEY = `sudSasavotaAutoScanProgressV1:login:${broadcasterLogin}`;
   const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
   const ARCHIVE_VERSION = 1;
-  const SCAN_PROGRESS_VERSION = 1;
+  const SCAN_PROGRESS_VERSION = 2;
   const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
   const SCAN_CLICK_DELAY_MS = 750;
   const SCAN_SCROLL_DELAY_MS = 900;
@@ -33,6 +33,7 @@
   const MAX_SCAN_CASES = 5_000;
   const MAX_CASE_BYTES = 32 * 1024;
   const MAX_ARCHIVE_BYTES = 24 * 1024 * 1024;
+  const MAX_CHAT_LINES = 30;
   const MAX_STAGNANT_SCROLLS = 4;
   let debounceTimer = 0;
   let lastFingerprint = "";
@@ -119,6 +120,15 @@
     return snapshot;
   }
 
+  function verifiedSnapshot(item, expectedIdentity) {
+    if (!item || typeof item !== "object") return null;
+    const snapshot = { ...item };
+    const verifiedRequestHint = String(expectedIdentity?.requestHint || "").trim();
+    if (verifiedRequestHint) snapshot.requestHint = verifiedRequestHint;
+    else delete snapshot.requestHint;
+    return snapshot;
+  }
+
   function utf8ByteLength(value) {
     const text = typeof value === "string" ? value : JSON.stringify(value);
     if (typeof TextEncoder === "function") return new TextEncoder().encode(text).byteLength;
@@ -142,9 +152,9 @@
     const candidate = {
       ...item,
       appeal: String(item?.appeal || ""),
-      chat: Array.isArray(item?.chat) ? item.chat.slice() : [],
+      chat: Array.isArray(item?.chat) ? item.chat.slice(-MAX_CHAT_LINES) : [],
     };
-    while (candidate.chat.length > 0 && utf8ByteLength(candidate) > MAX_CASE_BYTES) candidate.chat.pop();
+    while (candidate.chat.length > 0 && utf8ByteLength(candidate) > MAX_CASE_BYTES) candidate.chat.shift();
     if (utf8ByteLength(candidate) <= MAX_CASE_BYTES) return candidate;
     let low = 0;
     let high = candidate.appeal.length;
@@ -174,7 +184,7 @@
     return fitted;
   }
 
-  async function storeCases(items, expectedRunId = null) {
+  async function storeCases(items, expectedRunId = null, options = {}) {
     if (!Array.isArray(items) || items.length === 0) return false;
     if (expectedRunId !== null && expectedRunId !== autoScanRunId) return false;
     const stored = await chrome.storage.local.get([STORAGE_KEY, CAPTURE_CONTROL_KEY]);
@@ -192,7 +202,18 @@
     for (const item of items) {
       if (!item?.nickname) continue;
       const incomingKey = caseStorageKey(item);
-      if (hasTrustedNicknameCase(nextCases, item)) continue;
+      const replaceTrustedNickname = options.replaceTrustedNickname === true
+        && !String(item?.requestHint ?? "").trim();
+      if (hasTrustedNicknameCase(nextCases, item) && !replaceTrustedNickname) continue;
+      if (replaceTrustedNickname) {
+        const normalizedNickname = String(item.nickname).trim().toLowerCase();
+        const withoutLegacyIds = nextCases.filter((candidate) => !(
+          String(candidate?.requestHint ?? "").trim()
+          && String(candidate?.nickname ?? "").trim().toLowerCase() === normalizedNickname
+        ));
+        if (withoutLegacyIds.length !== nextCases.length) changed = true;
+        nextCases = withoutLegacyIds;
+      }
       const previousIndex = nextCases.findIndex((entry) => caseStorageKey(entry) === incomingKey);
       const previous = previousIndex >= 0 ? nextCases[previousIndex] : null;
       const nextItem = fitCaseToByteBudget(mergeCapturedCase(previous, item));
@@ -236,8 +257,14 @@
     const extracted = globalThis.SudPanelExtractor.extractCase(document, location);
     const item = unverifiedSnapshot(extracted);
     if (!item) return null;
-    await storeCase(item);
-    return item;
+    const stored = await storeCase(item);
+    return { item, stored };
+  }
+
+  async function storedCaseKeys(expectedEpoch) {
+    const stored = await chrome.storage.local.get(STORAGE_KEY);
+    const archive = validArchive(stored[STORAGE_KEY], expectedEpoch);
+    return new Set((archive?.cases ?? []).map(caseStorageKey));
   }
 
   function scheduleCollection(delay = 700) {
@@ -384,16 +411,22 @@
     const requestHint = String(entry?.key || "").startsWith("request:")
       ? String(entry.key).slice("request:".length)
       : "";
-    return nickname || requestHint ? { nickname, requestHint } : null;
+    const separatorIndex = [text.indexOf("•"), text.indexOf("·")]
+      .filter((index) => index >= 0)
+      .sort((a, b) => a - b)[0] ?? -1;
+    const appeal = separatorIndex >= 0 ? normalizeText({ textContent: text.slice(separatorIndex + 1) }) : "";
+    return nickname || requestHint ? { nickname, requestHint, appeal } : null;
   }
 
   function matchesExpectedIdentity(item, expectedIdentity) {
     if (!item) return false;
     const expectedNickname = String(expectedIdentity?.nickname || "").toLowerCase();
     const expectedRequestHint = String(expectedIdentity?.requestHint || "");
+    const expectedAppeal = globalThis.SudPanelExtractor.normalize(expectedIdentity?.appeal || "").toLowerCase();
     if (!expectedNickname && !expectedRequestHint) return false;
     if (expectedNickname && String(item.nickname || "").toLowerCase() !== expectedNickname) return false;
     if (expectedRequestHint && String(item.requestHint || "") !== expectedRequestHint) return false;
+    if (expectedAppeal && globalThis.SudPanelExtractor.normalize(item.appeal || "").toLowerCase() !== expectedAppeal) return false;
     return true;
   }
 
@@ -585,8 +618,9 @@
       activeCaptureEpoch = control.epoch;
       const runId = ++autoScanRunId;
 
-      const initialItem = await collectCurrent();
-      let previousFingerprint = initialItem ? fingerprint(initialItem) : "";
+      const initialCapture = await collectCurrent();
+      const initialItem = initialCapture?.item ?? null;
+      let previousFingerprint = "";
       let scroller = findRequestListScroller();
       let targets = discoverRequestTargets(scroller);
       if (targets.length === 0 && initialItem) {
@@ -608,16 +642,21 @@
       const failures = new Map();
       const wasComplete = progress.complete;
       let stagnantScrolls = 0;
+      let reachedEnd = false;
       const flushPending = async () => {
         if (pendingBatch.length === 0) return true;
         if (runId !== autoScanRunId) return false;
         const batch = pendingBatch.splice(0);
         if (!await currentCapture(control.epoch)) return false;
-        await storeCases(batch.map((entry) => entry.item), runId);
+        await storeCases(batch.map((entry) => entry.item), runId, { replaceTrustedNickname: true });
         if (runId !== autoScanRunId || !await currentCapture(control.epoch)) return false;
+        const confirmedKeys = await storedCaseKeys(control.epoch);
         for (const entry of batch) {
           queuedKeys.delete(entry.key);
-          seen.add(entry.key);
+          if (confirmedKeys.has(caseStorageKey(entry.item))) {
+            seen.add(entry.key);
+            failures.delete(entry.key);
+          } else failures.set(entry.key, (failures.get(entry.key) || 0) + 1);
         }
         progress.seenRowKeys = Array.from(seen);
         progress.processed = seen.size;
@@ -630,16 +669,6 @@
         await delay(SCAN_SCROLL_DELAY_MS);
       }
       targets = discoverRequestTargets(findRequestListScroller() || scroller);
-      const initialNickname = String(initialItem?.nickname || "").toLowerCase();
-      const initialRow = initialNickname
-        ? targets.find((entry) => normalizeText(entry.target).toLowerCase().startsWith(`${initialNickname} `))
-        : null;
-      if (initialRow && !seen.has(initialRow.key)) {
-        seen.add(initialRow.key);
-        progress.seenRowKeys = Array.from(seen);
-        progress.processed = seen.size;
-        await saveScanProgress(control, progress, runId);
-      }
       if (wasComplete && targets.length > 0 && targets.every((entry) => seen.has(entry.key))) {
         return;
       }
@@ -666,8 +695,9 @@
             failures.set(next.key, (failures.get(next.key) || 0) + 1);
             continue;
           }
-          const item = await waitForDifferentCase(previousFingerprint, expectedIdentity, 5_000);
+          const extractedItem = await waitForDifferentCase(previousFingerprint, expectedIdentity, 5_000);
           if (runId !== autoScanRunId || !await currentCapture(control.epoch)) break;
+          const item = verifiedSnapshot(extractedItem, expectedIdentity);
           if (!item) {
             failures.set(next.key, (failures.get(next.key) || 0) + 1);
           } else {
@@ -693,12 +723,16 @@
         stagnantScrolls = moved || discoveredNewRow ? 0 : stagnantScrolls + 1;
         scroller = nextScroller;
         if (stagnantScrolls >= MAX_STAGNANT_SCROLLS) {
-          progress.complete = true;
+          reachedEnd = true;
           break;
         }
       }
       if (runId === autoScanRunId) {
-        await flushPending();
+        if (!await flushPending()) return;
+        progress.complete = reachedEnd
+          && failures.size === 0
+          && pendingBatch.length === 0
+          && queuedKeys.size === 0;
         progress.seenRowKeys = Array.from(seen);
         progress.processed = seen.size;
         await saveScanProgress(control, progress, runId);
@@ -747,6 +781,7 @@
       matchesExpectedIdentity,
       storeCases,
       unverifiedSnapshot,
+      verifiedSnapshot,
       utf8ByteLength,
       validCaptureControl,
       waitForDifferentCase,

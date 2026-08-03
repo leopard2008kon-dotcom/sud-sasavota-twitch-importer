@@ -3,6 +3,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
+let sitePanelImport = null;
+try {
+  sitePanelImport = await import("../../site/app/twitch-panel-import.ts");
+} catch (error) {
+  if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+}
+
 const source = await readFile(new URL("../twitch-panel.js", import.meta.url), "utf8");
 
 class MockElement {
@@ -132,14 +139,25 @@ function createVirtualQueueEnvironment({
   startInDetail = false,
   pauseAfterFirstBatch = false,
   rejectBootstrapOnce = false,
+  stickyRequestHint = "",
+  initialSelectedIndex = null,
+  keepListVisibleInDetail = false,
+  asyncDetailPolls = 0,
+  failFirstClicksForIndex = -1,
+  failClickCount = 0,
+  clockStepMs = 0,
 }) {
   const hooks = {};
   const rowHeight = 60;
   const windowSize = Math.min(20, total);
   const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
   const progressKey = "sudSasavotaAutoScanProgressV1:login:alpha";
-  let selectedIndex = startInDetail ? Math.min(63, total - 1) : -1;
-  let listVisible = !startInDetail;
+  let selectedIndex = Number.isInteger(initialSelectedIndex)
+    ? Math.max(0, Math.min(initialSelectedIndex, total - 1))
+    : startInDetail ? Math.min(63, total - 1) : -1;
+  let pendingSelectedIndex = -1;
+  let staleDetailPolls = 0;
+  let listVisible = keepListVisibleInDetail || !startInDetail;
   let windowStart = 0;
   let visibleRows = [];
   let storageListener = null;
@@ -173,8 +191,13 @@ function createVirtualQueueEnvironment({
       row.scrollIntoView = () => undefined;
       row.click = () => {
         clickCounts[index] += 1;
-        selectedIndex = index;
-        listVisible = false;
+        if (asyncDetailPolls > 0) {
+          pendingSelectedIndex = index;
+          staleDetailPolls = asyncDetailPolls;
+        } else {
+          selectedIndex = index;
+        }
+        if (!keepListVisibleInDetail) listVisible = false;
       };
       return row;
     });
@@ -258,16 +281,37 @@ function createVirtualQueueEnvironment({
   class MutationObserver {
     observe() {}
   }
+  const NativeDate = Date;
+  let fakeNow = NativeDate.now();
+  const ContextDate = clockStepMs > 0
+    ? class extends NativeDate {
+        static now() {
+          fakeNow += clockStepMs;
+          return fakeNow;
+        }
+      }
+    : NativeDate;
   const extractor = {
-    extractCase: () => selectedIndex < 0 ? null : ({
-      nickname: `user_${String(selectedIndex).padStart(4, "0")}`,
-      appeal: `appeal ${selectedIndex}`,
-      bannedAt: "13:44 · 03.08.26",
-      previousBans: selectedIndex % 5,
-      chat: [{ time: "13:44", author: "moderator", text: `message ${selectedIndex}` }],
-      importedAt: new Date(selectedIndex + 1).toISOString(),
-      requestHint: `request-${selectedIndex}`,
-    }),
+    extractCase: () => {
+      if (pendingSelectedIndex >= 0) {
+        if (staleDetailPolls > 0) staleDetailPolls -= 1;
+        else {
+          selectedIndex = pendingSelectedIndex;
+          pendingSelectedIndex = -1;
+        }
+      }
+      return selectedIndex < 0 ? null : ({
+        nickname: `user_${String(selectedIndex).padStart(4, "0")}`,
+        appeal: selectedIndex === failFirstClicksForIndex && clickCounts[selectedIndex] <= failClickCount
+          ? "stale appeal"
+          : `appeal ${selectedIndex}`,
+        bannedAt: "13:44 · 03.08.26",
+        previousBans: selectedIndex % 5,
+        chat: [{ time: "13:44", author: "moderator", text: `message ${selectedIndex}` }],
+        importedAt: new Date(selectedIndex + 1).toISOString(),
+        requestHint: stickyRequestHint || `request-${selectedIndex}`,
+      });
+    },
     normalize: (value) => String(value ?? "").replace(/\s+/g, " ").trim(),
   };
   vm.runInNewContext(source, {
@@ -278,12 +322,15 @@ function createVirtualQueueEnvironment({
     },
     location: {
       pathname: "/moderator/alpha/unban-requests",
-      href: "https://www.twitch.tv/moderator/alpha/unban-requests",
+      href: stickyRequestHint
+        ? `https://www.twitch.tv/moderator/alpha/unban-requests?id=${stickyRequestHint}`
+        : "https://www.twitch.tv/moderator/alpha/unban-requests",
     },
     chrome,
     window,
     document,
     MutationObserver,
+    Date: ContextDate,
     URL,
     getComputedStyle: (element) => element.style,
     console,
@@ -380,6 +427,15 @@ test("keeps a virtualized row key stable while Twitch's relative time changes", 
   const nineteenMinutes = new MockElement({ text: "ongodlevell\n19 минут назад • 67" });
 
   assert.equal(hooks.stableTargetKey(eighteenMinutes), hooks.stableTargetKey(nineteenMinutes));
+});
+
+test("keeps separator characters that are part of the appeal identity", () => {
+  const hooks = loadHooks([]);
+  const row = new MockElement({ text: "ongodlevell\n20 минут назад · часть 1 · часть 2" });
+  const identity = hooks.expectedIdentityForTarget({ key: hooks.stableTargetKey(row), target: row });
+
+  assert.equal(identity.nickname, "ongodlevell");
+  assert.equal(identity.appeal, "часть 1 · часть 2");
 });
 
 test("binds capture controls to the requested broadcaster and epoch", () => {
@@ -501,6 +557,32 @@ test("never assigns a transitional URL request id to an unverified current snaps
   assert.equal(hooks.caseStorageKey(snapshot), "nickname:old_user");
 });
 
+test("drops a sticky URL id after a plain Twitch row verifies the nickname", () => {
+  const hooks = loadHooks([]);
+  const snapshot = hooks.verifiedSnapshot({
+    nickname: "hoodrxchx",
+    appeal: "appeal",
+    requestHint: "11",
+    chat: [],
+  }, { nickname: "hoodrxchx", requestHint: "" });
+
+  assert.equal(snapshot.requestHint, undefined);
+  assert.equal(hooks.caseStorageKey(snapshot), "nickname:hoodrxchx");
+});
+
+test("keeps a request id only when the clicked Twitch row supplied that id", () => {
+  const hooks = loadHooks([]);
+  const snapshot = hooks.verifiedSnapshot({
+    nickname: "hoodrxchx",
+    appeal: "appeal",
+    requestHint: "stale-url-id",
+    chat: [],
+  }, { nickname: "hoodrxchx", requestHint: "trusted-row-id" });
+
+  assert.equal(snapshot.requestHint, "trusted-row-id");
+  assert.equal(hooks.caseStorageKey(snapshot), "request:trusted-row-id");
+});
+
 test("detects any trusted request id before accepting an unverified nickname snapshot", () => {
   const hooks = loadHooks([]);
   const snapshot = {
@@ -575,12 +657,59 @@ test("does not write a fresh no-id snapshot over one older trusted request", asy
   assert.equal(stored[archiveKey].cases[0], oldCase);
 });
 
+test("persists removal of a legacy sticky-id duplicate after row verification", async () => {
+  const now = Date.now();
+  const controlKey = "sudSasavotaPanelCaptureControlV1";
+  const archiveKey = "sudSasavotaPanelCasesV2:login:alpha";
+  const nicknameCase = {
+    nickname: "same_user",
+    appeal: "current appeal",
+    bannedAt: "today",
+    previousBans: 3,
+    chat: [{ time: "13:00", author: "moderator", text: "current evidence" }],
+  };
+  const stored = {
+    [controlKey]: {
+      enabled: true,
+      epoch: "migration-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: now + 60_000,
+    },
+    [archiveKey]: {
+      version: 1,
+      epoch: "migration-epoch",
+      expiresAt: now + 60_000,
+      cases: [{ ...nicknameCase, requestHint: "11" }, nicknameCase],
+    },
+  };
+  let writes = 0;
+  const storageLocal = {
+    get: async (keys) => {
+      const requested = Array.isArray(keys) ? keys : [keys];
+      return Object.fromEntries(requested.filter((key) => key in stored).map((key) => [key, stored[key]]));
+    },
+    set: async (values) => {
+      writes += 1;
+      Object.assign(stored, values);
+    },
+    remove: async () => undefined,
+  };
+  const hooks = loadHooks([], storageLocal);
+
+  const changed = await hooks.storeCases([nicknameCase], null, { replaceTrustedNickname: true });
+
+  assert.equal(changed, true);
+  assert.equal(writes, 1);
+  assert.equal(stored[archiveKey].cases.length, 1);
+  assert.equal(stored[archiveKey].cases[0].requestHint, undefined);
+});
+
 test("enforces deterministic UTF-8 byte budgets for cases and the full archive", () => {
   const hooks = loadHooks([]);
   const oversizedCase = {
     nickname: "large_user",
     requestHint: "large-request",
-    appeal: "я".repeat(20_000),
+    appeal: "я".repeat(5_000),
     chat: Array.from({ length: 50 }, (_, index) => ({
       time: "13:44",
       author: "moderator",
@@ -590,7 +719,13 @@ test("enforces deterministic UTF-8 byte budgets for cases and the full archive",
   const fittedCase = hooks.fitCaseToByteBudget(oversizedCase);
   assert.ok(fittedCase);
   assert.ok(hooks.utf8ByteLength(fittedCase) <= 32 * 1024);
-  assert.ok(fittedCase.chat.length < oversizedCase.chat.length);
+  assert.ok(fittedCase.chat.length <= 30);
+  assert.match(fittedCase.chat[fittedCase.chat.length - 1].text, /^49:/);
+  const survivingIndexes = Array.from(fittedCase.chat, (line) => Number(line.text.split(":", 1)[0]));
+  assert.deepEqual(
+    survivingIndexes,
+    Array.from({ length: survivingIndexes.length }, (_, index) => 50 - survivingIndexes.length + index),
+  );
 
   const cases = Array.from({ length: 850 }, (_, index) => ({
     nickname: `user_${index}`,
@@ -631,6 +766,117 @@ test("releases the scanner lock after a rejected bootstrap read so the next scan
   assert.equal(stored[environment.progressKey].complete, true);
 });
 
+test("stores all plain Twitch rows when the page URL keeps one stale request id", async () => {
+  const total = 3;
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch: "sticky-url-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60_000,
+    },
+  };
+  const clicks = new Uint16Array(total);
+  const environment = createVirtualQueueEnvironment({
+    total,
+    stored,
+    clickCounts: clicks,
+    stickyRequestHint: "11",
+    initialSelectedIndex: 2,
+    keepListVisibleInDetail: true,
+    asyncDetailPolls: 2,
+  });
+
+  await environment.hooks.autoScanQueue();
+
+  assert.equal(stored[environment.progressKey].processed, 3);
+  assert.equal(stored[environment.archiveKey].cases.length, 3);
+  assert.equal(stored[environment.archiveKey].cases.every((item) => !item.requestHint), true);
+  assert.deepEqual(
+    new Set(stored[environment.archiveKey].cases.map((item) => item.nickname)),
+    new Set(["user_0000", "user_0001", "user_0002"]),
+  );
+  assert.equal(clicks.every((count) => count === 1), true);
+
+  if (sitePanelImport) {
+    const imports = sitePanelImport.mergeTwitchPanelImports(
+      [],
+      sitePanelImport.parseTwitchPanelCases(stored[environment.archiveKey].cases),
+    );
+    for (let index = 0; index < total; index += 1) {
+      const nickname = `user_${String(index).padStart(4, "0")}`;
+      const imported = sitePanelImport.findTwitchPanelCase(nickname, imports, String(11 + index));
+      assert.ok(imported);
+      assert.equal(imported.requestHint, undefined);
+      assert.equal(imported.chat[0].text, `message ${index}`);
+    }
+    assert.equal(sitePanelImport.findTwitchPanelCase("user_0001", imports, "11")?.chat[0].text, "message 1");
+  }
+});
+
+test("does not mark a failed lower virtualized row complete and retries it on the next scan", async () => {
+  const total = 30;
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch: "failed-lower-row-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    },
+  };
+  const clicks = new Uint16Array(total);
+  const environment = createVirtualQueueEnvironment({
+    total,
+    stored,
+    clickCounts: clicks,
+    failFirstClicksForIndex: 25,
+    failClickCount: 2,
+    clockStepMs: 500,
+  });
+
+  await environment.hooks.autoScanQueue();
+  assert.ok(stored[environment.progressKey], `missing progress; stored keys: ${Object.keys(stored).join(", ")}`);
+  assert.equal(stored[environment.progressKey].processed, 29);
+  assert.equal(stored[environment.progressKey].complete, false);
+  assert.equal(clicks[25], 2);
+
+  await environment.hooks.autoScanQueue();
+  assert.equal(stored[environment.progressKey].processed, 30);
+  assert.equal(stored[environment.progressKey].complete, true);
+  assert.equal(clicks[25], 3);
+  assert.equal(stored[environment.archiveKey].cases.length, 30);
+  assert.equal(clicks.every((count, index) => count === (index === 25 ? 3 : 1)), true);
+  assert.equal(new Set(stored[environment.archiveKey].cases.map((item) => item.nickname)).size, 30);
+});
+
+test("marks a tail batch complete after a transient row failure is recovered", async () => {
+  const total = 3;
+  const stored = {
+    sudSasavotaPanelCaptureControlV1: {
+      enabled: true,
+      epoch: "transient-tail-epoch",
+      broadcasterLogin: "alpha",
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    },
+  };
+  const clicks = new Uint16Array(total);
+  const environment = createVirtualQueueEnvironment({
+    total,
+    stored,
+    clickCounts: clicks,
+    failFirstClicksForIndex: 2,
+    failClickCount: 1,
+    clockStepMs: 500,
+  });
+
+  await environment.hooks.autoScanQueue();
+
+  assert.equal(stored[environment.progressKey].processed, 3);
+  assert.equal(stored[environment.progressKey].complete, true);
+  assert.deepEqual(Array.from(clicks), [1, 1, 2]);
+  assert.equal(stored[environment.archiveKey].cases.length, 3);
+});
+
 test("resumes a persisted batch in a fresh VM and returns from detail without reclicking rows", async () => {
   const total = 70;
   const stored = {
@@ -668,12 +914,9 @@ test("resumes a persisted batch in a fresh VM and returns from detail without re
   assert.equal(clicks.every((count) => count === 1), true);
   assert.equal(stored[secondRun.progressKey].processed, total);
   assert.equal(stored[secondRun.progressKey].complete, true);
-  const requestIds = stored[secondRun.archiveKey].cases
-    .map((item) => item.requestHint)
-    .filter(Boolean);
   assert.equal(stored[secondRun.archiveKey].cases.length, total);
-  assert.equal(stored[secondRun.archiveKey].cases.every((item) => Boolean(item.requestHint)), true);
-  assert.equal(new Set(requestIds).size, total);
+  assert.equal(stored[secondRun.archiveKey].cases.every((item) => !item.requestHint), true);
+  assert.equal(new Set(stored[secondRun.archiveKey].cases.map((item) => item.nickname)).size, total);
 });
 
 test("revalidates a virtualized button's identity immediately before clicking", () => {
