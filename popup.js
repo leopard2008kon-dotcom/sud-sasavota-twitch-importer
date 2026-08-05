@@ -11,6 +11,8 @@ const EVIDENCE_TTL_MS = 12 * 60 * 60 * 1000;
 const status = document.querySelector("#status");
 const clearButton = document.querySelector("#clear");
 const toggleScanButton = document.querySelector("#toggle-scan");
+const toggleCourtButton = document.querySelector("#toggle-court");
+const TOGGLE_COURT_MESSAGE = "SUD_SASAVOTA_TOGGLE_COURT";
 
 function validEpoch(epoch) {
   return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
@@ -94,6 +96,26 @@ toggleScanButton.addEventListener("click", async () => {
   await chrome.storage.local.set({ [AUTO_SCAN_KEY]: stored[AUTO_SCAN_KEY] === false });
   await refresh();
   toggleScanButton.disabled = false;
+});
+
+toggleCourtButton.addEventListener("click", async () => {
+  toggleCourtButton.disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!Number.isInteger(tab?.id) || !/\/unban-requests(?:[/?#]|$)/i.test(tab.url || "")) {
+      status.textContent = "Сначала откройте страницу апелляций Twitch.";
+      return;
+    }
+    const response = await chrome.tabs.sendMessage(tab.id, { type: TOGGLE_COURT_MESSAGE });
+    toggleCourtButton.textContent = response?.open
+      ? "Закрыть Суд внутри Twitch"
+      : "Открыть Суд внутри Twitch";
+    window.close();
+  } catch {
+    status.textContent = "Обновите вкладку Twitch и попробуйте ещё раз.";
+  } finally {
+    toggleCourtButton.disabled = false;
+  }
 });
 
 clearButton.addEventListener("click", async () => {

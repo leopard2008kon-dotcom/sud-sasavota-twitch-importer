@@ -1,0 +1,79 @@
+.sud-twitch-launcher {
+  position: fixed;
+  z-index: 2147483646;
+  top: 58px;
+  right: 14px;
+  min-height: 38px;
+  padding: 0 18px;
+  color: #fff4db;
+  border: 1px solid #d6a950;
+  border-radius: 3px;
+  background: #76091f;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 45%);
+  font: 800 12px/1.2 Arial, sans-serif;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.sud-twitch-court {
+  position: fixed;
+  z-index: 2147483647;
+  inset: 0;
+  display: grid;
+  grid-template-rows: 44px minmax(0, 1fr);
+  color: #fff4db;
+  background: #100508;
+  isolation: isolate;
+}
+
+.sud-twitch-court__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 14px 0 18px;
+  border-bottom: 1px solid #6f2737;
+  background: #18070b;
+  box-shadow: 0 3px 18px rgb(0 0 0 / 45%);
+  font: 700 13px/1 Arial, sans-serif;
+  letter-spacing: 0.08em;
+}
+
+.sud-twitch-court__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.sud-twitch-court__actions button {
+  min-height: 30px;
+  padding: 0 12px;
+  color: #fff4db;
+  border: 1px solid #78532a;
+  border-radius: 3px;
+  background: transparent;
+  font: 700 12px/1 Arial, sans-serif;
+  cursor: pointer;
+}
+
+.sud-twitch-court__actions .sud-twitch-court__close {
+  border-color: #a91c3a;
+  background: #6f0a20;
+}
+
+.sud-twitch-court__frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #100508;
+}
+
+.sud-twitch-launcher:focus-visible,
+.sud-twitch-court__actions button:focus-visible {
+  outline: 3px solid #ffda88;
+  outline-offset: 2px;
+}
+
+html.sud-twitch-court-open,
+html.sud-twitch-court-open body {
+  overflow: hidden !important;
+}

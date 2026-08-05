@@ -98,6 +98,12 @@ button {
   background: transparent;
 }
 
+button.primary-action {
+  color: #fff4db;
+  border-color: #d6a950;
+  background: #8f0d2a;
+}
+
 a:focus-visible,
 button:focus-visible {
   outline: 2px solid #ffda88;
