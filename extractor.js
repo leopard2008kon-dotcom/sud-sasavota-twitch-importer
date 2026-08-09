@@ -3,7 +3,6 @@
 
   const USERNAME_PATTERN = /^[a-z0-9_]{2,25}$/i;
   const TIME_PATTERN = /^(\d{1,2}:\d{2})\s*/;
-  const MAX_CHAT_LINES = 30;
   const UI_TEXT = new Set([
     "Отклонить",
     "Разбанить",
@@ -155,7 +154,6 @@
           ...parsedRow,
           flagged: /AutoMod|удалено|задержано|заблокированн/i.test(line) || undefined,
         });
-        if (chat.length > MAX_CHAT_LINES) chat.shift();
       }
     }
 
@@ -264,7 +262,6 @@
           ...parsedRow,
           flagged: childFlagged || undefined,
         });
-        if (chat.length > MAX_CHAT_LINES) chat.shift();
       }
     }
 
@@ -303,8 +300,7 @@
           ...parsedRow,
           flagged: /AutoMod|удалено|задержано|заблокированн/i.test(record.text) || undefined,
         }];
-      })
-      .slice(-MAX_CHAT_LINES);
+      });
   }
 
   function extractCase(document, location) {

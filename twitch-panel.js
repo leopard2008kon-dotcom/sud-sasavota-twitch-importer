@@ -34,9 +34,8 @@
   const SCAN_SCROLL_DELAY_MS = 900;
   const SCAN_BATCH_SIZE = 64;
   const MAX_SCAN_CASES = 5_000;
-  const MAX_CASE_BYTES = 32 * 1024;
-  const MAX_ARCHIVE_BYTES = 24 * 1024 * 1024;
-  const MAX_CHAT_LINES = 30;
+  const MAX_CASE_BYTES = 1024 * 1024;
+  const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
   const MAX_STAGNANT_SCROLLS = 4;
   let debounceTimer = 0;
   let lastFingerprint = "";
@@ -182,7 +181,7 @@
     const candidate = {
       ...item,
       appeal: String(item?.appeal || ""),
-      chat: Array.isArray(item?.chat) ? item.chat.slice(-MAX_CHAT_LINES) : [],
+      chat: Array.isArray(item?.chat) ? [...item.chat] : [],
     };
     while (candidate.chat.length > 0 && utf8ByteLength(candidate) > MAX_CASE_BYTES) candidate.chat.shift();
     if (utf8ByteLength(candidate) <= MAX_CASE_BYTES) return candidate;
@@ -487,19 +486,28 @@
     if (expectedChatCount === null || !pageShowsBanDate || !pageShowsBanCount) {
       return { ready: false, blocking: true, expectedChatCount: null, requiredChatLines: null };
     }
-    const requiredChatLines = expectedChatCount === null
-      ? null
-      : Math.min(expectedChatCount, MAX_CHAT_LINES);
+    const requiredChatLines = expectedChatCount;
     const chat = Array.isArray(item?.chat) ? item.chat : [];
     const expectedNickname = String(item?.nickname || "").toLowerCase();
     const chatIdentityReady = requiredChatLines === 0 || chat.some((line) => (
       String(line?.author || "").toLowerCase() === expectedNickname
     ));
     const chatReady = chat.length >= requiredChatLines && chatIdentityReady;
+    const historyReady = findLoadPreviousChatButton() === null;
     const dateReady = Boolean(item?.bannedAt);
     const bansReady = item?.previousBans !== undefined;
-    const ready = chatReady && dateReady && bansReady;
+    const ready = chatReady && historyReady && dateReady && bansReady;
     return { ready, blocking: !ready, expectedChatCount, requiredChatLines };
+  }
+
+  function findLoadPreviousChatButton() {
+    return Array.from(document.querySelectorAll("button")).find((button) => {
+      if (!visible(button) || isDecisionControl(button)) return false;
+      const text = controlText(button);
+      if (!/^(?:load previous|load earlier|загрузить предыдущие|показать предыдущие)(?:\s|$)/i.test(text)) return false;
+      const rect = button.getBoundingClientRect();
+      return rect.left >= leftListBoundary() && rect.height <= 90;
+    }) || null;
   }
 
   async function markScanHealthy() {
@@ -644,10 +652,13 @@
     }
     return new Promise((resolve) => {
       const startedAt = Date.now();
+      let deadline = startedAt + timeout;
+      const maximumDeadline = startedAt + 90_000;
       let bestItem = null;
       let bestScore = -1;
       let candidateFingerprint = "";
       let stablePolls = 0;
+      let lastChatLoadAt = 0;
       const check = () => {
         const item = globalThis.SudPanelExtractor.extractCase(document, location);
         const itemFingerprint = item ? fingerprint(item) : "";
@@ -667,6 +678,12 @@
             stablePolls = 1;
           }
           const hydration = detailHydrationReadiness(bestItem);
+          const loadPrevious = findLoadPreviousChatButton();
+          if (hydration.requiredChatLines !== null && loadPrevious && Date.now() - lastChatLoadAt >= 450) {
+              lastChatLoadAt = Date.now();
+              deadline = Math.min(maximumDeadline, Math.max(deadline, lastChatLoadAt + 5_000));
+              loadPrevious.click();
+          }
           // Twitch may briefly render `Chat logs (0)` before the real history
           // arrives. Zero-chat cases are therefore accepted only after the
           // complete timeout; a non-zero hydrated case may finish early.
@@ -674,7 +691,7 @@
             return resolve(bestItem);
           }
         }
-        if (Date.now() - startedAt >= timeout) return resolve(bestItem);
+        if (Date.now() >= deadline) return resolve(bestItem);
         window.setTimeout(check, 180);
       };
       window.setTimeout(check, 260);
@@ -913,6 +930,7 @@
       caseStorageKey,
       collectCurrent,
       detailHydrationReadiness,
+      findLoadPreviousChatButton,
       discoverRequestTargets,
       enrichCapturedCase,
       hasTrustedNicknameCase,

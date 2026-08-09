@@ -80,7 +80,7 @@ kostasmostas
   );
 });
 
-test("keeps only the latest 30 visible Twitch chat messages", () => {
+test("keeps every visible Twitch chat message", () => {
   const rows = Array.from({ length: 35 }, (_, index) => (
     `${String(index).padStart(2, "0")}:00 kostasmostas: message-${index}`
   )).join("\n");
@@ -94,9 +94,9 @@ appeal
 Разбанить
   `, "https://www.twitch.tv/popout/moderator/satropik/unban-requests?id=11");
 
-  assert.equal(result.chat.length, 30);
-  assert.equal(result.chat[0].text, "message-5");
-  assert.equal(result.chat[29].text, "message-34");
+  assert.equal(result.chat.length, 35);
+  assert.equal(result.chat[0].text, "message-0");
+  assert.equal(result.chat[34].text, "message-34");
 });
 
 test("preserves repeated identical Twitch messages as distinct chat rows", () => {
@@ -143,7 +143,7 @@ test("reads the current Twitch chat container and infers the ban moment", () => 
   );
 });
 
-test("keeps the latest 30 rows on Twitch's primary accessible chat path", () => {
+test("keeps every row on Twitch's primary accessible chat path", () => {
   const messages = Array.from({ length: 34 }, (_, index) => ({
     innerText: `${String(index % 24).padStart(2, "0")}:${String(index).padStart(2, "0")} ongodlevell: message-${index}${index === 33 ? " (Удалено: satropik)" : ""}`,
   }));
@@ -159,9 +159,9 @@ test("keeps the latest 30 rows on Twitch's primary accessible chat path", () => 
     "ongodlevell",
   );
 
-  assert.equal(result.chat.length, 30);
-  assert.equal(result.chat[0].text, "message-5");
-  assert.equal(result.chat[28].flagged, true);
-  assert.equal(result.chat[29].text, "банит ongodlevell");
+  assert.equal(result.chat.length, 35);
+  assert.equal(result.chat[0].text, "message-0");
+  assert.equal(result.chat[33].flagged, true);
+  assert.equal(result.chat[34].text, "банит ongodlevell");
   assert.equal(result.bannedAt, "18:18 · 03.08.2026");
 });

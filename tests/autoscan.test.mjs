@@ -552,19 +552,41 @@ test("waits for all 17 advertised chat rows instead of accepting the first hydra
   assert.equal(hooks.detailHydrationReadiness(result).ready, true);
 });
 
-test("caps hydration readiness at the 30-row storage limit", () => {
+test("waits for the complete advertised chat history", () => {
   const hooks = loadHooks([]);
   hooks.__document.body.innerText = "Chat logs (48)\nBanned: 13:44 · 03.08.26\nBans 3";
   const item = {
     nickname: "large_chat",
     bannedAt: "13:44 · 03.08.26",
     previousBans: 3,
-    chat: Array.from({ length: 30 }, (_, index) => ({ author: "large_chat", text: `message ${index}` })),
+    chat: Array.from({ length: 48 }, (_, index) => ({ author: "large_chat", text: `message ${index}` })),
   };
 
   const readiness = hooks.detailHydrationReadiness(item);
-  assert.equal(readiness.requiredChatLines, 30);
+  assert.equal(readiness.requiredChatLines, 48);
   assert.equal(readiness.ready, true);
+});
+
+test("only clicks the dedicated load-previous-chat control in the detail pane", () => {
+  const loadPrevious = new MockElement({
+    tagName: "button",
+    text: "Загрузить предыдущие 15",
+    rect: { left: 620, top: 180, right: 860, bottom: 220, width: 240, height: 40 },
+  });
+  const sidebarControl = new MockElement({
+    tagName: "button",
+    text: "Загрузить предыдущие",
+    rect: { left: 10, top: 180, right: 250, bottom: 220, width: 240, height: 40 },
+  });
+  const hooks = loadHooks([sidebarControl, loadPrevious]);
+
+  assert.equal(hooks.findLoadPreviousChatButton(), loadPrevious);
+  assert.equal(hooks.detailHydrationReadiness({
+    nickname: "alpha",
+    bannedAt: "13:44 · 03.08.26",
+    previousBans: 1,
+    chat: [{ author: "alpha", text: "message" }],
+  }).ready, false);
 });
 
 test("gives a stale Chat logs (0) marker time to hydrate for the newly selected case", async () => {
@@ -859,8 +881,8 @@ test("enforces deterministic UTF-8 byte budgets for cases and the full archive",
   };
   const fittedCase = hooks.fitCaseToByteBudget(oversizedCase);
   assert.ok(fittedCase);
-  assert.ok(hooks.utf8ByteLength(fittedCase) <= 32 * 1024);
-  assert.ok(fittedCase.chat.length <= 30);
+  assert.ok(hooks.utf8ByteLength(fittedCase) <= 1024 * 1024);
+  assert.equal(fittedCase.chat.length, 50);
   assert.match(fittedCase.chat[fittedCase.chat.length - 1].text, /^49:/);
   const survivingIndexes = Array.from(fittedCase.chat, (line) => Number(line.text.split(":", 1)[0]));
   assert.deepEqual(
@@ -875,8 +897,8 @@ test("enforces deterministic UTF-8 byte budgets for cases and the full archive",
     chat: [],
   }));
   const fittedArchive = hooks.fitArchiveToByteBudget(cases);
-  assert.ok(fittedArchive.length < cases.length);
-  assert.ok(hooks.utf8ByteLength(fittedArchive) <= 24 * 1024 * 1024);
+  assert.equal(fittedArchive.length, cases.length);
+  assert.ok(hooks.utf8ByteLength(fittedArchive) <= 128 * 1024 * 1024);
   assert.equal(fittedArchive[0].requestHint, "request-0");
 });
 

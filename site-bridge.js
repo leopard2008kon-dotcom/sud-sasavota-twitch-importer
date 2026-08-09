@@ -2,6 +2,21 @@
   "use strict";
 
   const CONTEXT_PING = "SUD_SASAVOTA_CONTEXT_PING";
+  const EMBED_CONTEXT_REQUEST = "SUD_SASAVOTA_GET_EMBED_CONTEXT";
+  const RESOLVE_REQUEST = "SUD_SASAVOTA_RESOLVE_REQUEST";
+  const REMOVE_RESOLVED_REQUEST = "SUD_SASAVOTA_REMOVE_RESOLVED_REQUEST";
+  const AUTH_COMPLETE = "SUD_SASAVOTA_EXTENSION_AUTH_COMPLETE";
+  const EMBEDDED_BROADCASTER_ID = "0";
+
+  function consumeExtensionAuthorization() {
+    if (window.top !== window || new URLSearchParams(window.location.search).get("extension_auth") !== "connected") return;
+    const session = new URLSearchParams(window.location.hash.slice(1)).get("sud_extension_session") || "";
+    if (!/^[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}$/.test(session) || session.length > 16_384) return;
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    void chrome.runtime.sendMessage({ type: AUTH_COMPLETE, session }).catch(() => undefined);
+  }
+
+  consumeExtensionAuthorization();
 
   const LEGACY_STORAGE_KEY = "sudSasavotaPanelCasesV1";
   const ID_PREFIX = "sudSasavotaPanelCasesV2:id:";
@@ -106,7 +121,7 @@
     const current = validCaptureControl(stored[CAPTURE_CONTROL_KEY], binding);
     const control = {
       enabled: true,
-      epoch: current && current.expiresAt === boundedExpiry ? current.epoch : crypto.randomUUID(),
+      epoch: current ? current.epoch : crypto.randomUUID(),
       expiresAt: boundedExpiry,
       broadcasterId: binding.broadcasterId,
       broadcasterLogin: binding.broadcasterLogin,
@@ -249,6 +264,7 @@
         source: "sud-sasavota-extension",
         type: "TWITCH_PANEL_CASES",
         broadcasterId: binding.broadcasterId,
+        broadcasterLogin: binding.broadcasterLogin,
         mode: mustReplace ? "replace" : "merge",
         cases: payloadCases,
       }, window.location.origin);
@@ -296,10 +312,60 @@
       return;
     }
 
-    if (event.data.type === "REQUEST_PANEL_CASES") {
-      const binding = validBinding(event.data);
-      if (!binding) return;
+    if (event.data.type === "REQUEST_TWITCH_VERDICT") {
+      const requestId = typeof event.data.requestId === "string" ? event.data.requestId.trim() : "";
+      const verdict = event.data.verdict;
+      const nonce = typeof event.data.nonce === "string" ? event.data.nonce : "";
+      if (
+        !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)
+        || (verdict !== "unban" && verdict !== "uphold")
+        || !/^[A-Za-z0-9_-]{8,128}$/.test(nonce)
+      ) return;
+      void chrome.runtime.sendMessage({ type: RESOLVE_REQUEST, requestId, verdict, nonce })
+        .then((result) => {
+          window.postMessage({
+            source: "sud-sasavota-extension",
+            type: "TWITCH_VERDICT_RESULT",
+            nonce,
+            ok: result?.ok === true,
+            authRequired: result?.authRequired === true,
+            error: typeof result?.error === "string" ? result.error.slice(0, 300) : undefined,
+          }, window.location.origin);
+        })
+        .catch(() => {
+          window.postMessage({
+            source: "sud-sasavota-extension",
+            type: "TWITCH_VERDICT_RESULT",
+            nonce,
+            ok: false,
+            error: "Расширение не ответило. Перезагрузите его и повторите попытку.",
+          }, window.location.origin);
+        });
+      return;
+    }
+
+    if (event.data.type === "FORGET_RESOLVED_TWITCH_CASE") {
+      const requestId = typeof event.data.requestId === "string" ? event.data.requestId.trim() : "";
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) return;
+      void chrome.runtime.sendMessage({ type: REMOVE_RESOLVED_REQUEST, requestId }).catch(() => undefined);
+      return;
+    }
+
+    if (event.data.type === "REQUEST_PANEL_CASES" || event.data.type === "REQUEST_EMBEDDED_PANEL_CASES") {
+      const embedded = event.data.type === "REQUEST_EMBEDDED_PANEL_CASES";
       void enqueueMessageMutation(async () => {
+        const binding = embedded
+          ? await chrome.runtime.sendMessage({ type: EMBED_CONTEXT_REQUEST }).then((context) => (
+              context?.ok === true && /^[a-z0-9_]{2,25}$/.test(context.broadcasterLogin)
+                ? {
+                    broadcasterId: EMBEDDED_BROADCASTER_ID,
+                    broadcasterLogin: context.broadcasterLogin,
+                    expiresAt: Date.now() + EVIDENCE_TTL_MS,
+                  }
+                : null
+            ))
+          : validBinding(event.data);
+        if (!binding) return;
         const generation = ++operationGeneration;
         activeBinding = null;
         activeCaptureEpoch = "";

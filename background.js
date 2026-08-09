@@ -15,6 +15,12 @@ const EVIDENCE_PREFIXES = [
 const CAPTURE_CONTROL_KEY = "sudSasavotaPanelCaptureControlV1";
 const EXPIRY_ALARM = "sudSasavotaEvidenceExpiryV1";
 const CONTEXT_PING = "SUD_SASAVOTA_CONTEXT_PING";
+const EMBED_CONTEXT_REQUEST = "SUD_SASAVOTA_GET_EMBED_CONTEXT";
+const RESOLVE_REQUEST = "SUD_SASAVOTA_RESOLVE_REQUEST";
+const REMOVE_RESOLVED_REQUEST = "SUD_SASAVOTA_REMOVE_RESOLVED_REQUEST";
+const AUTH_COMPLETE = "SUD_SASAVOTA_EXTENSION_AUTH_COMPLETE";
+const EXTENSION_SESSION_KEY = "sudSasavotaExtensionSessionV1";
+const SITE_ORIGIN = "https://sud-sasavota.vercel.app";
 const CONTENT_SCRIPT_URLS = [
   "https://www.twitch.tv/*unban-requests*",
   "https://dashboard.twitch.tv/*unban-requests*",
@@ -26,6 +32,119 @@ let bootstrapPromise = null;
 let lastBootstrapAt = 0;
 let prunePromise = null;
 let pruneRequested = false;
+
+function broadcasterLoginFromTwitchUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.origin !== "https://www.twitch.tv" && url.origin !== "https://dashboard.twitch.tv") return "";
+    const parts = url.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part).toLowerCase());
+    if (!parts.includes("unban-requests")) return "";
+    if (parts[0] === "popout" && parts[1] === "moderator") return parts[2] || "";
+    if (parts[0] === "moderator") return parts[1] || "";
+    if (parts[0] === "u") return parts[1] || "";
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function validEncryptedSession(value) {
+  return typeof value === "string"
+    && value.length <= 16_384
+    && /^[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}$/.test(value);
+}
+
+function validVerdictMessage(message) {
+  const requestId = typeof message?.requestId === "string" ? message.requestId.trim() : "";
+  const verdict = message?.verdict;
+  const nonce = typeof message?.nonce === "string" ? message.nonce : "";
+  return /^[A-Za-z0-9_-]{1,128}$/.test(requestId)
+    && (verdict === "unban" || verdict === "uphold")
+    && /^[A-Za-z0-9_-]{8,128}$/.test(nonce)
+    ? { requestId, verdict, nonce }
+    : null;
+}
+
+async function beginExtensionAuthorization() {
+  await chrome.tabs.create({ url: `${SITE_ORIGIN}/api/auth/twitch?extension=1` });
+}
+
+async function resolveTwitchRequest(message, sender) {
+  const verdict = validVerdictMessage(message);
+  const broadcasterLogin = broadcasterLoginFromTwitchUrl(sender.tab?.url || "");
+  if (!verdict || !/^[a-z0-9_]{2,25}$/.test(broadcasterLogin)) {
+    return { ok: false, nonce: verdict?.nonce || "", error: "Вердикт разрешён только внутри открытой панели апелляций Twitch." };
+  }
+
+  const stored = await chrome.storage.session.get(EXTENSION_SESSION_KEY);
+  const encryptedSession = stored[EXTENSION_SESSION_KEY];
+  if (!validEncryptedSession(encryptedSession)) {
+    await beginExtensionAuthorization();
+    return {
+      ok: false,
+      nonce: verdict.nonce,
+      authRequired: true,
+      error: "Подтвердите доступ в открывшемся окне Twitch, затем повторите удар.",
+    };
+  }
+
+  try {
+    const response = await fetch(`${SITE_ORIGIN}/api/twitch/extension/resolve`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Sud-Extension ${encryptedSession}`,
+      },
+      body: JSON.stringify({
+        requestId: verdict.requestId,
+        verdict: verdict.verdict,
+        broadcasterLogin,
+      }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (response.status === 401) {
+      await chrome.storage.session.remove(EXTENSION_SESSION_KEY);
+      await beginExtensionAuthorization();
+      return {
+        ok: false,
+        nonce: verdict.nonce,
+        authRequired: true,
+        error: payload?.error || "Авторизация истекла. Подтвердите доступ и повторите удар.",
+      };
+    }
+    if (!response.ok || payload?.ok !== true) {
+      return { ok: false, nonce: verdict.nonce, error: payload?.error || "Twitch не принял вердикт." };
+    }
+    if (validEncryptedSession(payload.extensionSession)) {
+      await chrome.storage.session.set({ [EXTENSION_SESSION_KEY]: payload.extensionSession });
+    }
+    return { ok: true, nonce: verdict.nonce, status: payload.status };
+  } catch {
+    return { ok: false, nonce: verdict.nonce, error: "Не удалось связаться с Twitch. Повторите попытку." };
+  }
+}
+
+async function removeResolvedRequest(message, sender) {
+  const requestId = typeof message?.requestId === "string" ? message.requestId.trim() : "";
+  const broadcasterLogin = broadcasterLoginFromTwitchUrl(sender.tab?.url || "");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !/^[a-z0-9_]{2,25}$/.test(broadcasterLogin)) {
+    return { ok: false };
+  }
+  const stored = await chrome.storage.local.get(null);
+  const controlSnapshot = stored[CAPTURE_CONTROL_KEY];
+  const control = validCaptureControl(controlSnapshot);
+  if (!control || controlSnapshot.broadcasterLogin !== broadcasterLogin) return { ok: false };
+
+  const updates = {};
+  for (const [key, archive] of Object.entries(stored)) {
+    if (!key.startsWith(STORAGE_PREFIX) || !key.endsWith(`:epoch:${control.epoch}`)) continue;
+    if (archive?.epoch !== control.epoch || !Array.isArray(archive.cases)) continue;
+    const cases = archive.cases.filter((item) => String(item?.requestHint || "") !== requestId);
+    if (cases.length !== archive.cases.length) updates[key] = { ...archive, cases };
+  }
+  if (Object.keys(updates).length > 0) await chrome.storage.local.set(updates);
+  return { ok: true };
+}
 
 function validEpoch(epoch) {
   return typeof epoch === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(epoch);
@@ -183,6 +302,46 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   ) {
     void schedulePrune();
   }
+});
+
+chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+  if (message?.type === EMBED_CONTEXT_REQUEST) {
+    const broadcasterLogin = broadcasterLoginFromTwitchUrl(sender.tab?.url || "");
+    sendResponse(
+      /^[a-z0-9_]{2,25}$/.test(broadcasterLogin)
+        ? { ok: true, broadcasterLogin }
+        : { ok: false },
+    );
+    return false;
+  }
+  if (message?.type === RESOLVE_REQUEST) {
+    void resolveTwitchRequest(message, sender).then(sendResponse);
+    return true;
+  }
+  if (message?.type === REMOVE_RESOLVED_REQUEST) {
+    void removeResolvedRequest(message, sender).then(sendResponse);
+    return true;
+  }
+  if (message?.type === AUTH_COMPLETE) {
+    const senderUrl = sender.tab?.url || "";
+    let trustedSender = false;
+    try {
+      const url = new URL(senderUrl);
+      trustedSender = url.origin === SITE_ORIGIN && url.searchParams.get("extension_auth") === "connected";
+    } catch {
+      trustedSender = false;
+    }
+    if (!trustedSender || !validEncryptedSession(message.session)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    void chrome.storage.session.set({ [EXTENSION_SESSION_KEY]: message.session }).then(async () => {
+      sendResponse({ ok: true });
+      if (Number.isInteger(sender.tab?.id)) await chrome.tabs.remove(sender.tab.id).catch(() => undefined);
+    });
+    return true;
+  }
+  return undefined;
 });
 
 // A manually reloaded/unpacked extension starts a fresh worker without
