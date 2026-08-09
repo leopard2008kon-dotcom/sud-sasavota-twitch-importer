@@ -501,7 +501,7 @@
   }
 
   function findLoadPreviousChatButton() {
-    return Array.from(document.querySelectorAll("button")).find((button) => {
+    return Array.from(document.querySelectorAll?.("button") ?? []).find((button) => {
       if (!visible(button) || isDecisionControl(button)) return false;
       const text = controlText(button);
       if (!/^(?:load previous|load earlier|загрузить предыдущие|показать предыдущие)(?:\s|$)/i.test(text)) return false;

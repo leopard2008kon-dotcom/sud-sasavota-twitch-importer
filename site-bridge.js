@@ -314,14 +314,15 @@
 
     if (event.data.type === "REQUEST_TWITCH_VERDICT") {
       const requestId = typeof event.data.requestId === "string" ? event.data.requestId.trim() : "";
+      const userLogin = typeof event.data.userLogin === "string" ? event.data.userLogin.trim().toLowerCase() : "";
       const verdict = event.data.verdict;
       const nonce = typeof event.data.nonce === "string" ? event.data.nonce : "";
       if (
-        !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)
+        (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId) && !/^[a-z0-9_]{2,25}$/.test(userLogin))
         || (verdict !== "unban" && verdict !== "uphold")
         || !/^[A-Za-z0-9_-]{8,128}$/.test(nonce)
       ) return;
-      void chrome.runtime.sendMessage({ type: RESOLVE_REQUEST, requestId, verdict, nonce })
+      void chrome.runtime.sendMessage({ type: RESOLVE_REQUEST, requestId, userLogin, verdict, nonce })
         .then((result) => {
           window.postMessage({
             source: "sud-sasavota-extension",
@@ -346,8 +347,9 @@
 
     if (event.data.type === "FORGET_RESOLVED_TWITCH_CASE") {
       const requestId = typeof event.data.requestId === "string" ? event.data.requestId.trim() : "";
-      if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) return;
-      void chrome.runtime.sendMessage({ type: REMOVE_RESOLVED_REQUEST, requestId }).catch(() => undefined);
+      const userLogin = typeof event.data.userLogin === "string" ? event.data.userLogin.trim().toLowerCase() : "";
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId) && !/^[a-z0-9_]{2,25}$/.test(userLogin)) return;
+      void chrome.runtime.sendMessage({ type: REMOVE_RESOLVED_REQUEST, requestId, userLogin }).catch(() => undefined);
       return;
     }
 

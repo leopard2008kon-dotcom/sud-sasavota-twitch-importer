@@ -56,12 +56,13 @@ function validEncryptedSession(value) {
 
 function validVerdictMessage(message) {
   const requestId = typeof message?.requestId === "string" ? message.requestId.trim() : "";
+  const userLogin = typeof message?.userLogin === "string" ? message.userLogin.trim().toLowerCase() : "";
   const verdict = message?.verdict;
   const nonce = typeof message?.nonce === "string" ? message.nonce : "";
-  return /^[A-Za-z0-9_-]{1,128}$/.test(requestId)
+  return (/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || /^[a-z0-9_]{2,25}$/.test(userLogin))
     && (verdict === "unban" || verdict === "uphold")
     && /^[A-Za-z0-9_-]{8,128}$/.test(nonce)
-    ? { requestId, verdict, nonce }
+    ? { requestId, userLogin, verdict, nonce }
     : null;
 }
 
@@ -97,6 +98,7 @@ async function resolveTwitchRequest(message, sender) {
       },
       body: JSON.stringify({
         requestId: verdict.requestId,
+        userLogin: verdict.userLogin,
         verdict: verdict.verdict,
         broadcasterLogin,
       }),
@@ -126,8 +128,12 @@ async function resolveTwitchRequest(message, sender) {
 
 async function removeResolvedRequest(message, sender) {
   const requestId = typeof message?.requestId === "string" ? message.requestId.trim() : "";
+  const userLogin = typeof message?.userLogin === "string" ? message.userLogin.trim().toLowerCase() : "";
   const broadcasterLogin = broadcasterLoginFromTwitchUrl(sender.tab?.url || "");
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !/^[a-z0-9_]{2,25}$/.test(broadcasterLogin)) {
+  if (
+    (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId) && !/^[a-z0-9_]{2,25}$/.test(userLogin))
+    || !/^[a-z0-9_]{2,25}$/.test(broadcasterLogin)
+  ) {
     return { ok: false };
   }
   const stored = await chrome.storage.local.get(null);
@@ -139,7 +145,10 @@ async function removeResolvedRequest(message, sender) {
   for (const [key, archive] of Object.entries(stored)) {
     if (!key.startsWith(STORAGE_PREFIX) || !key.endsWith(`:epoch:${control.epoch}`)) continue;
     if (archive?.epoch !== control.epoch || !Array.isArray(archive.cases)) continue;
-    const cases = archive.cases.filter((item) => String(item?.requestHint || "") !== requestId);
+    const cases = archive.cases.filter((item) => (
+      (!requestId || String(item?.requestHint || "") !== requestId)
+      && (!userLogin || String(item?.nickname || "").trim().toLowerCase() !== userLogin)
+    ));
     if (cases.length !== archive.cases.length) updates[key] = { ...archive, cases };
   }
   if (Object.keys(updates).length > 0) await chrome.storage.local.set(updates);

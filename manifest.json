@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "СУД САСАВОТА — история Twitch",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Переносит видимую историю чата из панели апелляций Twitch в СУД САСАВОТА.",
   "permissions": ["storage", "alarms", "unlimitedStorage", "activeTab"],
   "host_permissions": [
